@@ -1,0 +1,148 @@
+package relay
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/stark-shark/nodovi-agent/internal/proto"
+)
+
+// Fleet management: an admin asks this machine to load or unload a model the
+// backend already knows. The owner must opt in (remote_model_control) and the
+// backend must support it (llama.cpp router mode). Only ids from the backend's
+// own list are accepted, so a request can never name a file or a URL.
+
+const maxCtlConcurrent = 2
+
+// ModelController is implemented by backends that can load/unload models.
+type ModelController interface {
+	CanControlModels() bool
+	LoadModel(ctx context.Context, id string) error
+	UnloadModel(ctx context.Context, id string) error
+}
+
+// controls lists the remote controls this machine currently allows.
+func (s *session) controls() []string {
+	mc, ok := s.c.backend.(ModelController)
+	if ok && s.c.cfg.Policy.Get().RemoteModelControl && mc.CanControlModels() {
+		return []string{proto.ControlModels}
+	}
+	return nil
+}
+
+func (s *session) acceptModelCtl(ctx context.Context, r proto.Req) {
+	reject := func(code, msg string, status int) {
+		_ = s.send(ctx, proto.Error{Type: proto.TError, RID: r.RID, Code: code, Message: msg, Status: status})
+	}
+	var body proto.ModelCtl
+	if err := json.Unmarshal(r.Body, &body); err != nil || body.Model == "" || len(body.Model) > 200 {
+		reject(proto.ErrBadRequest, "invalid "+r.Op+" request", 400)
+		return
+	}
+	veto := s.c.cfg.Policy.Get()
+	mc, ok := s.c.backend.(ModelController)
+	if !veto.RemoteModelControl {
+		reject(proto.ErrPolicyDenied, "this machine's owner hasn't allowed remote model control", 403)
+		return
+	}
+	if !ok || !mc.CanControlModels() {
+		reject(proto.ErrOpNotAllowed, "this machine's model server can't load or unload models (needs llama-server in router mode)", 400)
+		return
+	}
+	if !veto.ModelAllowed(body.Model) {
+		reject(proto.ErrPolicyDenied, "the model isn't allowed on this machine", 403)
+		return
+	}
+	if r.Op == proto.OpModelLoad {
+		if ok, why := veto.Serving(time.Now()); !ok {
+			reject(proto.ErrBackendUnavailable, "node unavailable: "+why, 503)
+			return
+		}
+	}
+	deadline := time.Duration(r.DeadlineMS) * time.Millisecond
+	if deadline <= 0 || deadline > s.c.cfg.MaxDeadline {
+		deadline = s.c.cfg.MaxDeadline
+	}
+
+	s.mu.Lock()
+	if s.ctlReqs >= maxCtlConcurrent {
+		s.mu.Unlock()
+		reject(proto.ErrOverloaded, "another model change is in progress on this machine", 429)
+		return
+	}
+	if _, dup := s.reqs[r.RID]; dup {
+		s.mu.Unlock()
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, deadline)
+	s.reqs[r.RID] = cancel
+	s.ctlReqs++
+	s.wg.Add(1)
+	s.mu.Unlock()
+
+	go func() {
+		defer s.wg.Done()
+		defer func() {
+			s.mu.Lock()
+			s.ctlReqs--
+			s.mu.Unlock()
+			s.finish(r.RID)
+		}()
+		s.handleModelCtl(ctx, rctx, r, mc, body.Model)
+	}()
+}
+
+func (s *session) handleModelCtl(sctx, rctx context.Context, r proto.Req, mc ModelController, id string) {
+	t0 := time.Now()
+	log := s.c.log.With("rid", r.RID, "op", r.Op, "model", id)
+	fail := func(code, msg string, status int, retryable bool) {
+		_ = s.send(sctx, proto.Error{Type: proto.TError, RID: r.RID, Code: code, Message: msg, Status: status, Retryable: retryable})
+		log.Warn("model change failed", "code", code)
+	}
+	mctx, cancel := context.WithTimeout(rctx, 10*time.Second)
+	models, err := s.c.backend.Models(mctx)
+	cancel()
+	if err != nil {
+		fail(proto.ErrBackendUnavailable, "the model server isn't answering", 503, true)
+		return
+	}
+	if !slices.ContainsFunc(models, func(m proto.Model) bool { return m.ID == id }) {
+		fail(proto.ErrModelNotFound, "no model named "+strconv.Quote(id)+" on this machine", 404, false)
+		return
+	}
+	if r.Op == proto.OpModelLoad {
+		err = mc.LoadModel(rctx, id)
+	} else {
+		err = mc.UnloadModel(rctx, id)
+	}
+	// Watch the model list closely for a while: loading can finish later.
+	s.fastUntil.Store(time.Now().Add(2 * time.Minute).UnixMilli())
+	select {
+	case s.kick <- struct{}{}:
+	default:
+	}
+	switch {
+	case errors.Is(rctx.Err(), context.DeadlineExceeded):
+		fail(proto.ErrTimeout, "the model server didn't answer in time", 504, true)
+		return
+	case errors.Is(rctx.Err(), context.Canceled):
+		return
+	case err != nil:
+		msg := err.Error()
+		if len(msg) > 300 {
+			msg = msg[:300]
+		}
+		fail(proto.ErrBackend, msg, 502, false)
+		return
+	}
+	if err := s.send(sctx, proto.Start{Type: proto.TStart, RID: r.RID, Status: 200, ContentType: "application/json"}); err != nil {
+		return
+	}
+	_ = s.send(sctx, proto.Chunk{Type: proto.TChunk, RID: r.RID, Seq: 1, Data: `{"ok":true}`})
+	_ = s.send(sctx, proto.End{Type: proto.TEnd, RID: r.RID, Timings: proto.Timings{TotalMS: time.Since(t0).Milliseconds()}})
+	log.Info("model change requested", "ms", time.Since(t0).Milliseconds())
+}
