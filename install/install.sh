@@ -5,7 +5,14 @@
 #
 # Downloads the latest release for this OS/CPU, verifies its SHA-256 checksum,
 # and installs `nodovi` to /usr/local/bin (if writable) or ~/.local/bin.
-# Environment overrides: NODOVI_INSTALL_DIR, NODOVI_DOWNLOAD_BASE.
+#
+# It also installs llama.cpp's llama-server (the official ggml-org release
+# build for this machine, checksum-verified) so the agent can run your models
+# itself. Skipped when llama-server is already on your PATH.
+#
+# Environment overrides: NODOVI_INSTALL_DIR, NODOVI_DOWNLOAD_BASE,
+#   NODOVI_SKIP_LLAMA=1 (don't install llama.cpp),
+#   NODOVI_LLAMA_VARIANT=cpu|vulkan|cuda, NODOVI_LLAMA_TAG=<release tag>.
 set -eu
 
 BASE="${NODOVI_DOWNLOAD_BASE:-https://github.com/stark-shark/nodovi-agent/releases/latest/download}"
@@ -69,7 +76,77 @@ case ":$PATH:" in
   *":$dir:"*) ;;
   *) say "Add it to your PATH:  export PATH=\"$dir:\$PATH\"" ;;
 esac
+# ---- llama.cpp -----------------------------------------------------------------
+
+case "$os" in
+  darwin) data="$HOME/Library/Application Support/nodovi" ;;
+  *) data="${XDG_CONFIG_HOME:-$HOME/.config}/nodovi" ;;
+esac
+llama_ok=""
+
+install_llama() {
+  LREPO="https://github.com/ggml-org/llama.cpp"
+  tag="${NODOVI_LLAMA_TAG:-}"
+  if [ -z "$tag" ]; then
+    # The /releases/latest page redirects to /releases/tag/<tag>.
+    tag="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$LREPO/releases/latest" 2>/dev/null | sed 's#.*/tag/##')"
+  fi
+  case "$tag" in b[0-9]*) ;; *) say "Couldn't find the latest llama.cpp release."; return 1 ;; esac
+
+  variant="${NODOVI_LLAMA_VARIANT:-}"
+  if [ -z "$variant" ]; then
+    if [ "$os" = darwin ]; then variant=metal
+    elif command -v nvidia-smi >/dev/null 2>&1 && [ "$arch" = amd64 ]; then variant=cuda
+    elif [ -e /dev/dri ] && { ldconfig -p 2>/dev/null | grep -q libvulkan; }; then variant=vulkan
+    else variant=cpu; fi
+  fi
+  la=x64; [ "$arch" = arm64 ] && la=arm64
+  extra=""
+  case "$os/$variant" in
+    darwin/*) asset="llama-$tag-bin-macos-$la.tar.gz" ;;
+    linux/cuda) asset="llama-$tag-bin-ubuntu-cuda-12.8-x64.tar.gz"; extra="cudart-llama-$tag-bin-ubuntu-cuda-12.8-x64.tar.gz" ;;
+    linux/vulkan) asset="llama-$tag-bin-ubuntu-vulkan-$la.tar.gz" ;;
+    *) asset="llama-$tag-bin-ubuntu-$la.tar.gz" ;;
+  esac
+
+  # Checksums come from GitHub's release metadata (sha256 digest per file).
+  fetch "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/$tag" "$tmp/release.json" || { say "Couldn't read the llama.cpp release details."; return 1; }
+  digest() { tr ',' '\n' <"$tmp/release.json" | awk -v n="\"$1\"" '$0 ~ "\"name\": *" n {f=1} f && /"digest"/ {gsub(/.*sha256:|".*/, ""); print; exit}'; }
+
+  rm -rf "$tmp/l"; mkdir -p "$tmp/l"
+  for f in $asset $extra; do
+    say "Downloading llama.cpp $tag ($variant)…"
+    fetch "$LREPO/releases/download/$tag/$f" "$tmp/$f" || { say "Download failed: $f"; return 1; }
+    want="$(digest "$f")"
+    [ -n "$want" ] || { say "No checksum published for $f; not installing it."; return 1; }
+    got="$(sha "$tmp/$f")"
+    [ "$want" = "$got" ] || { say "Checksum mismatch for $f; not installing it."; return 1; }
+    tar -xzf "$tmp/$f" -C "$tmp/l" || { say "Couldn't extract $f"; return 1; }
+  done
+  srv="$(find "$tmp/l" -type f -name llama-server | head -n 1)"
+  [ -n "$srv" ] || { say "The llama.cpp download didn't contain llama-server."; return 1; }
+  rm -rf "$data/llama"
+  mkdir -p "$data/llama" "$data/models"
+  cp -R "$tmp/l/." "$data/llama/"
+  find "$data/llama" -type f -name 'llama-*' -exec chmod 0755 {} +
+  say "Installed llama.cpp $tag to $data/llama"
+  llama_ok=1
+}
+
+if [ "${NODOVI_SKIP_LLAMA:-}" = 1 ]; then
+  :
+elif command -v llama-server >/dev/null 2>&1; then
+  say ""
+  say "Found llama-server on your PATH; the agent will use it."
+  llama_ok=1
+else
+  say ""
+  install_llama || say "Skipped llama.cpp. Install it yourself (https://github.com/ggml-org/llama.cpp) or run this installer again."
+fi
+mkdir -p "$data/models" 2>/dev/null || true
+
 say ""
 say "Next:"
-say "  nodovi up                   connect this machine (shows a code to approve)"
-say "  nodovi service install      keep it running in the background"
+say "  nodovi models add <your-model.gguf>   serve a model (or put .gguf files in $data/models)"
+say "  nodovi up                             connect this machine (shows a code to approve)"
+say "  nodovi service install                keep it running in the background"

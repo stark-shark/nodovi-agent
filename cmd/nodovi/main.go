@@ -9,21 +9,29 @@ package main
 
 import (
 	"context"
+	"crypto/ecdh"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/stark-shark/nodovi-agent/internal/backend"
 	"github.com/stark-shark/nodovi-agent/internal/enroll"
+	"github.com/stark-shark/nodovi-agent/internal/keybox"
+	"github.com/stark-shark/nodovi-agent/internal/llama"
+	"github.com/stark-shark/nodovi-agent/internal/local"
+	"github.com/stark-shark/nodovi-agent/internal/manage"
 	"github.com/stark-shark/nodovi-agent/internal/policy"
 	"github.com/stark-shark/nodovi-agent/internal/proto"
+	"github.com/stark-shark/nodovi-agent/internal/pull"
 	"github.com/stark-shark/nodovi-agent/internal/relay"
 )
 
@@ -48,6 +56,14 @@ func main() {
 		os.Exit(logout(args))
 	case "service":
 		os.Exit(serviceCmd(args))
+	case "models":
+		os.Exit(modelsCmd(args))
+	case "settings":
+		os.Exit(settingsCmd(args))
+	case "open":
+		os.Exit(openCmd(args))
+	case "machine-key":
+		os.Exit(machineKey())
 	case "version", "--version", "-v":
 		fmt.Println(version)
 	case "help", "--help", "-h":
@@ -65,8 +81,21 @@ Usage:
   nodovi up       Connect this machine. The first run shows a code to approve
                      in your dashboard; later runs reconnect automatically.
   nodovi run      Connect using NODOVI_NODE_TOKEN (scripted installs).
+                     Set NODOVI_MACHINE_KEY (from "nodovi machine-key")
+                     to receive provider keys assigned in the dashboard.
   nodovi status   Show which machine this agent is linked to.
   nodovi logout   Forget this machine's credentials.
+  nodovi open     Open this machine's control panel in your browser
+                     (models, downloads, llama.cpp settings).
+  nodovi models add <file.gguf>
+                     Serve a model (also: list, remove <name>, dir).
+                     The agent runs llama.cpp for you; models load on
+                     first request.
+  nodovi models pull <owner/repo> <file.gguf>
+                     Download a model from Hugging Face (checksum-verified).
+  nodovi settings [set key=value ... | reset]
+                     Show or change llama.cpp's settings (context size,
+                     GPU layers, parallel requests, ...).
   nodovi service install [--system]
                      Run in the background and start automatically
                      (also: uninstall, start, stop, restart, status).
@@ -85,6 +114,10 @@ type common struct {
 	creds      *string
 	apiURL     *string
 	noHostname *bool
+	llamaMode  *string
+	modelsDir  *string
+	machine    *string
+	panel      *bool
 }
 
 func commonFlags(fs *flag.FlagSet) *common {
@@ -97,6 +130,10 @@ func commonFlags(fs *flag.FlagSet) *common {
 		creds:      fs.String("credentials", envOr("NODOVI_CREDENTIALS", enroll.DefaultPath()), "where this machine's credentials are stored"),
 		apiURL:     fs.String("api", envOr("NODOVI_API", defaultAPI), "Nodovi API base URL"),
 		noHostname: fs.Bool("no-hostname", false, "don't show this computer's hostname in the dashboard"),
+		llamaMode:  fs.String("llama", envOr("NODOVI_LLAMA", "auto"), "run llama-server for you: auto (when nothing is listening on --backend), on, or off"),
+		modelsDir:  fs.String("models-dir", envOr("NODOVI_MODELS_DIR", llama.DefaultModelsDir()), "folder of .gguf models the managed llama-server serves"),
+		machine:    fs.String("machine-config", envOr("NODOVI_MACHINE_CONFIG", manage.DefaultPath()), "where this machine's model setup is saved"),
+		panel:      fs.Bool("panel", envOr("NODOVI_PANEL", "1") != "0", "serve the local control panel (nodovi open) on 127.0.0.1"),
 	}
 }
 
@@ -166,7 +203,25 @@ func serveCreds(ctx context.Context, log *slog.Logger, c *common, creds *enroll.
 		log.Error("saved api url invalid", "err", err)
 		return 1
 	}
-	return serve(ctx, log, c, enroll.RelayURL(api), creds.NodeID, creds.NodeToken)
+	// Machines enrolled before provider-key delivery get a key pair now.
+	if creds.EncKey == "" {
+		k, err := keybox.NewPrivateKey()
+		if err == nil {
+			creds.EncKey = k
+			if err := enroll.Save(*c.creds, creds); err != nil {
+				log.Warn("couldn't save this machine's key pair; provider keys won't be delivered", "err", err)
+				creds.EncKey = ""
+			}
+		}
+	}
+	var enc *ecdh.PrivateKey
+	if creds.EncKey != "" {
+		if enc, err = keybox.ParsePrivateKey(creds.EncKey); err != nil {
+			log.Warn("saved machine key is invalid; provider keys won't be delivered (run `nodovi up --reenroll` to fix)")
+			enc = nil
+		}
+	}
+	return serve(ctx, log, c, enroll.RelayURL(api), creds.NodeID, creds.NodeToken, enc)
 }
 
 // enrollInteractive runs device-code enrollment with Ctrl-C handling.
@@ -187,6 +242,16 @@ func enrollWith(ctx context.Context, c *common) int {
 	if h.Hostname != "" {
 		info["hostname"] = h.Hostname
 	}
+	// The machine's key pair for provider-key delivery: the public half goes
+	// with the enrollment, the private half stays in the credentials file.
+	encKey, err := keybox.NewPrivateKey()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "making this machine's key pair:", err)
+		return 1
+	}
+	if k, err := keybox.ParsePrivateKey(encKey); err == nil {
+		info["enc_key"] = keybox.PublicKey(k)
+	}
 	ec := &enroll.Client{API: api, Out: os.Stdout}
 	creds, err := ec.Enroll(ctx, info)
 	if err != nil {
@@ -196,6 +261,7 @@ func enrollWith(ctx context.Context, c *common) int {
 		fmt.Fprintln(os.Stderr, "Could not connect this machine:", err)
 		return 1
 	}
+	creds.EncKey = encKey
 	if err := enroll.Save(*c.creds, creds); err != nil {
 		fmt.Fprintln(os.Stderr, "saving credentials:", err)
 		return 1
@@ -221,10 +287,21 @@ func run(args []string) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return serve(ctx, log, c, *relayURL, *nodeID, token)
+	// Provider-key delivery needs a stable key pair; with explicit
+	// credentials it comes from NODOVI_MACHINE_KEY (off when unset).
+	var enc *ecdh.PrivateKey
+	if mk := os.Getenv("NODOVI_MACHINE_KEY"); mk != "" {
+		k, err := keybox.ParsePrivateKey(mk)
+		if err != nil {
+			log.Error("NODOVI_MACHINE_KEY is invalid (make one with `nodovi machine-key`)")
+			return 2
+		}
+		enc = k
+	}
+	return serve(ctx, log, c, *relayURL, *nodeID, token, enc)
 }
 
-func serve(ctx context.Context, log *slog.Logger, c *common, relayURL, nodeID, token string) int {
+func serve(ctx context.Context, log *slog.Logger, c *common, relayURL, nodeID, token string, enc *ecdh.PrivateKey) int {
 	if err := relay.ValidateRelayURL(relayURL); err != nil {
 		log.Error("invalid relay url", "err", err)
 		return 2
@@ -243,6 +320,23 @@ func serve(ctx context.Context, log *slog.Logger, c *common, relayURL, nodeID, t
 	defer close(stopWatch)
 	go pol.Watch(stopWatch, 2*time.Second)
 
+	sup, code := startLlama(ctx, log, c, bu.Hostname(), bu.Port())
+	if code != 0 {
+		return code
+	}
+	// The machine's model setup (llama.cpp settings, downloads), saved so the
+	// agent comes back with it after a restart.
+	puller := &pull.Puller{Dir: *c.modelsDir, Log: log, FreeSpace: pull.Free, API: hfEndpoint(log)}
+	mgr := &manage.Manager{Path: *c.machine, ModelsDir: *c.modelsDir, Sup: sup, Puller: puller, Log: log,
+		Remote: func() bool { return pol.Get().RemoteModels() }}
+	if err := mgr.Load(); err != nil {
+		log.Warn("saved machine setup ignored", "err", err)
+	}
+	if sup != nil {
+		go sup.Run(ctx)
+	}
+	go puller.Run(ctx)
+
 	b := backend.NewLlamaCpp(bu, os.Getenv("NODOVI_BACKEND_KEY"))
 	cl := relay.New(relay.Config{
 		RelayURL:       relayURL,
@@ -252,7 +346,18 @@ func serve(ctx context.Context, log *slog.Logger, c *common, relayURL, nodeID, t
 		MaxConcurrency: *c.maxConc,
 		Policy:         pol,
 		HW:             hw(*c.noHostname),
+		EncKey:         enc,
+		Manager:        mgr,
 	}, b, log)
+	mgr.OnChange = cl.StatusChanged
+	puller.OnChange = cl.StatusChanged
+	if *c.panel {
+		go func() {
+			if err := local.Serve(ctx, local.Options{Manager: mgr, Policy: pol, StatePath: local.DefaultStatePath(), Version: version, Log: log}); err != nil {
+				log.Warn("local panel not started", "err", err)
+			}
+		}()
+	}
 
 	log.Info("nodovi agent starting", "version", version, "node", nodeID, "backend", bu.String(), "policy", *c.policy)
 	if err := cl.Run(ctx); err != nil {
@@ -307,4 +412,155 @@ func envOr(k, d string) string {
 		return v
 	}
 	return d
+}
+
+// startLlama runs llama-server in the background when the owner hasn't
+// started one: "auto" does so only if nothing listens on the loopback backend
+// address, "on" requires it, "off" never does.
+func startLlama(ctx context.Context, log *slog.Logger, c *common, host, port string) (*llama.Supervisor, int) {
+	mode := *c.llamaMode
+	switch mode {
+	case "off":
+		return nil, 0
+	case "auto", "on":
+	default:
+		log.Error("--llama must be auto, on or off", "got", mode)
+		return nil, 2
+	}
+	addr := host + ":" + port
+	if host != "127.0.0.1" {
+		if mode == "on" {
+			log.Error("--llama=on needs a loopback --backend", "backend", addr)
+			return nil, 2
+		}
+		return nil, 0
+	}
+	if llama.Listening(addr) {
+		if mode == "on" {
+			log.Error("something is already listening on the backend port; stop it or pass --llama=auto", "addr", addr)
+			return nil, 2
+		}
+		log.Info("using the llama-server already running", "addr", addr)
+		return nil, 0
+	}
+	bin, err := llama.FindServer(llama.DataDir())
+	if err != nil {
+		if mode == "on" {
+			log.Error("llama-server not found; run the installer again or set NODOVI_LLAMA_SERVER", "err", err)
+			return nil, 1
+		}
+		log.Warn("nothing is listening on the backend and llama-server isn't installed; start your model server, or run the installer again to get llama.cpp", "addr", addr)
+		return nil, 0
+	}
+	if models, _ := llama.Models(*c.modelsDir); len(models) == 0 {
+		log.Warn("no models yet; add one with `nodovi models add <file.gguf>`", "dir", *c.modelsDir)
+	}
+	return &llama.Supervisor{Bin: bin, ModelsDir: *c.modelsDir, Port: port, Log: log}, 0
+}
+
+// ---- models -------------------------------------------------------------------
+
+func modelsCmd(args []string) int {
+	fs := flag.NewFlagSet("models", flag.ExitOnError)
+	dir := fs.String("models-dir", envOr("NODOVI_MODELS_DIR", llama.DefaultModelsDir()), "models folder")
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, `Usage:
+  nodovi models list                 Models the agent serves
+  nodovi models add <file.gguf>      Serve a model file (linked, not copied, when possible)
+  nodovi models remove <name>        Stop serving a model (your file is kept;
+                                     downloaded models are deleted)
+  nodovi models pull <owner/repo> <file.gguf> [--revision main]
+                                     Download a model from Hugging Face
+  nodovi models dir                  Print the models folder`)
+	}
+	if len(args) == 0 {
+		args = []string{"list"}
+	}
+	sub, rest := args[0], args[1:]
+	_ = fs.Parse(rest)
+	if *dir == "" {
+		fmt.Fprintln(os.Stderr, "cannot determine a models folder; pass --models-dir")
+		return 2
+	}
+	switch sub {
+	case "list", "ls":
+		ms, err := llama.Models(*dir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		if len(ms) == 0 {
+			fmt.Printf("No models yet. Add one:\n  nodovi models add <your-model.gguf>\n")
+			return 0
+		}
+		for _, m := range ms {
+			fmt.Println(strings.TrimSuffix(m, filepath.Ext(m)))
+		}
+	case "add":
+		if fs.NArg() != 1 {
+			fs.Usage()
+			return 2
+		}
+		dst, err := llama.Add(*dir, fs.Arg(0))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "nodovi models add:", err)
+			return 1
+		}
+		name := strings.TrimSuffix(filepath.Base(dst), filepath.Ext(dst))
+		fmt.Printf("Added %s. It appears in your dashboard within a minute; give it a public name on the Models page.\n", name)
+	case "pull":
+		return pullCmd(rest)
+	case "remove", "rm":
+		if fs.NArg() != 1 {
+			fs.Usage()
+			return 2
+		}
+		if cl, err := local.Dial(local.DefaultStatePath()); err == nil {
+			id := strings.TrimSuffix(fs.Arg(0), ".gguf")
+			if err := cl.Do("DELETE", "/api/models/"+url.PathEscape(id), nil, nil); err != nil {
+				fmt.Fprintln(os.Stderr, "nodovi models remove:", err)
+				return 1
+			}
+			fmt.Println("Removed.")
+			return 0
+		}
+		if err := llama.Remove(*dir, fs.Arg(0)); err != nil {
+			fmt.Fprintln(os.Stderr, "nodovi models remove:", err)
+			return 1
+		}
+		fmt.Println("Removed. Your model file was not deleted.")
+	case "dir":
+		fmt.Println(*dir)
+	default:
+		fs.Usage()
+		return 2
+	}
+	return 0
+}
+
+// machineKey prints a new private key for NODOVI_MACHINE_KEY (scripted
+// installs; `nodovi up` makes and keeps one itself). Store it like a token.
+func machineKey() int {
+	k, err := keybox.NewPrivateKey()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Println(k)
+	return 0
+}
+
+// hfEndpoint honours HF_ENDPOINT (Hugging Face's own variable, for mirrors):
+// https only, or http to loopback for tests.
+func hfEndpoint(log *slog.Logger) string {
+	v := os.Getenv("HF_ENDPOINT")
+	if v == "" {
+		return ""
+	}
+	u, err := url.Parse(v)
+	if err == nil && (u.Scheme == "https" || (u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost"))) && u.Host != "" {
+		return strings.TrimRight(v, "/")
+	}
+	log.Warn("ignoring HF_ENDPOINT: use an https:// address", "value", v)
+	return ""
 }

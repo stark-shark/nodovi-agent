@@ -13,7 +13,7 @@ breaking change.
 
 | type      | dir | fields | notes |
 |-----------|-----|--------|-------|
-| `hello`   | A→R | `v, agent_version, backend{kind, version?}, max_concurrency, hw?{os, arch, hostname, gpu}` | first frame after upgrade; `hw` is display-only |
+| `hello`   | A→R | `v, agent_version, backend{kind, version?}, max_concurrency, hw?{os, arch, hostname, gpu}, enc_key?` | first frame after upgrade; `hw` is display-only; `enc_key` is the machine's public key for provider-key delivery |
 | `welcome` | R→A | `v, session_id, max_concurrency, max_body_bytes` | relay's effective limits (min of both sides) |
 | `advert`  | A→R | `models[{id, loaded, state?}], mcp?[server], control?["models"]` | sent on connect and **only on change** (plus ≤1/min refresh) |
 | `req`     | R→A | `rid, op, body, stream, deadline_ms, alias` | `op` ∈ allowlist (`chat.completions`); `body` is the OpenAI JSON body with `model` already rewritten to the upstream model; the agent rewrites `model` in responses back to `alias` |
@@ -23,6 +23,8 @@ breaking change.
 | `error`   | A→R | `rid, code, message, status, retryable, started` | `started=true` ⇒ bytes already sent; caller stream is terminated, **never replayed** |
 | `cancel`  | R→A | `rid` | caller disconnected / deadline; agent aborts the backend request |
 | `drain`   | A→R | — | agent stopping: finish in-flight, accept nothing new |
+| `keys.get` | A→R | — | asks for the provider keys assigned to this machine; sent after `welcome` and every 5 min; relay answers at most once per 20 s |
+| `keys`    | R→A | `keys[{id, provider, label, base_url?, envelope}]` | the full current set (keys missing from it are no longer assigned); `envelope` opens only with this machine's private key |
 
 Liveness: **WebSocket protocol pings from the agent** (free on Cloudflare and do
 not wake a hibernated Durable Object). No application-level heartbeat frames.
@@ -69,6 +71,28 @@ model not allowed), `op_not_allowed` (400, backend can't), `model_not_found`
 (404), `overloaded` (429, at most 2 changes at once), `backend_error` (502).
 These requests don't use model slots and record no usage.
 
+## Provider-key delivery (`keys.get` / `keys`)
+
+An organization's provider keys (Anthropic, OpenAI, OpenRouter, ...) reach
+only the machines an admin assigns them to, directly or by tag.
+
+- The agent makes an X25519 key pair at enrollment (or on first start after
+  upgrading) and keeps the private half in its credentials file. The public
+  half goes in the enrollment request and in every `hello`.
+- The dashboard server holds `PROVIDER_KEYS_SECRET`, decrypts the stored key
+  and seals it per machine:
+  `x1.<ephemeral pub>.<nonce>.<AES-256-GCM ciphertext+tag>` (base64url), AES key =
+  HKDF-SHA256(X25519(ephemeral, machine), salt = ephemeral pub ‖ machine pub,
+  info = `nodovi provider key x1`), additional data =
+  `nodovi-pk|x1|<node id>|<key id>`. Implementations: `web/lib/node-seal.ts`,
+  `agent/internal/keybox`.
+- The relay reads envelopes with `relay_node_provider_keys` (only keys still
+  assigned to that machine, sealed to its current public key) and never sees
+  a usable key. TLS protects the tunnel; the envelope is what keeps the relay
+  blind.
+- The agent keeps opened keys in memory only and uses one only where the
+  machine's policy names it (`"nodovi_key": "<label>"`).
+
 ## Enrollment (HTTP, before the WebSocket exists)
 
 Device-code flow used by `nodovi up`. Both endpoints are unauthenticated and
@@ -76,12 +100,12 @@ rate limited per IP; the device code is a secret held only by the agent.
 
 | Step | Call | Response |
 |---|---|---|
-| 1 | `POST /agent/enroll/start` `{hostname?, os?, arch?, version?}` | `{device_code, user_code, expires_at, verification_uri, verification_uri_complete, interval}` |
+| 1 | `POST /agent/enroll/start` `{hostname?, os?, arch?, version?, enc_key?}` | `{device_code, user_code, expires_at, verification_uri, verification_uri_complete, interval}` |
 | 2 | User enters `user_code` at `verification_uri` (dashboard → `approve_enrollment`) | — |
 | 3 | `POST /agent/enroll/poll` `{device_code}` every `interval` s | `{status: "pending" \| "expired"}` or, exactly once, `{status: "approved", node_id, node_token}` |
 
 Codes expire after 15 minutes and are single use. The agent stores
-`{api_url, node_id, node_token}` in `<config dir>/nodovi/credentials.json`
+`{api_url, node_id, node_token, enc_key}` in `<config dir>/nodovi/credentials.json`
 (mode 0600) and derives the WebSocket URL as `wss://<api host>/agent/connect`.
 
 ## Node status and usage (relay → control plane)

@@ -42,9 +42,19 @@ type Veto struct {
 	// Cloud model providers a bot may use as its brain ("anthropic", "openai").
 	// Keys stay on this machine; see bot.Provider.
 	Providers map[string]bot.Provider `json:"providers,omitempty"`
-	// RemoteModelControl lets admins load and unload models from the dashboard
-	// (fleet management). Off by default; the backend must support it.
+	// RemoteModelControl is the older opt-in for loading and unloading models
+	// from the dashboard. It's now on unless remote_management is "off".
 	RemoteModelControl bool `json:"remote_model_control,omitempty"`
+	// RemoteManagement says what the dashboard may change on this machine:
+	// "models" (the default) lets it download, switch, load, unload and delete
+	// models and change llama.cpp's settings; "off" allows none of that.
+	// Nothing from the dashboard can add commands, bots or harnesses.
+	RemoteManagement string `json:"remote_management,omitempty"`
+}
+
+// RemoteModels reports whether the dashboard may manage models here.
+func (v *Veto) RemoteModels() bool {
+	return v == nil || v.RemoteManagement != "off"
 }
 
 // ExposedMCP returns the names of MCP servers exposed to remote callers, sorted.
@@ -103,6 +113,11 @@ type QuietRange struct {
 var days = []string{"sun", "mon", "tue", "wed", "thu", "fri", "sat"}
 
 func (v *Veto) Validate() error {
+	switch v.RemoteManagement {
+	case "", "models", "off":
+	default:
+		return errors.New(`remote_management must be "models" or "off"`)
+	}
 	if v.MaxTokensCap < 0 {
 		return errors.New("max_tokens_cap must be >= 0")
 	}

@@ -35,7 +35,7 @@ var anthropicFallbackModels = map[string]bool{
 
 func (m *anthropicModel) client() (anthropic.Client, error) {
 	opts := []option.RequestOption{option.WithHTTPClient(cloudHTTP), option.WithMaxRetries(2)}
-	if m.p.APIKeyEnv != "" || m.p.APIKeyFile != "" {
+	if m.p.APIKeyEnv != "" || m.p.APIKeyFile != "" || m.p.NodoviKey != "" {
 		key, err := m.p.apiKey("Anthropic")
 		if err != nil {
 			return anthropic.Client{}, err

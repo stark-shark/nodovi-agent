@@ -25,6 +25,9 @@ type Credentials struct {
 	NodeID    string    `json:"node_id"`
 	NodeToken string    `json:"node_token"`
 	CreatedAt time.Time `json:"created_at"`
+	// EncKey is this machine's private key for provider-key delivery
+	// (base64url X25519). Secret; never sent anywhere.
+	EncKey string `json:"enc_key,omitempty"`
 }
 
 // DefaultPath is <user config dir>/nodovi/credentials.json.

@@ -6,15 +6,18 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/stark-shark/nodovi-agent/internal/manage"
 	"github.com/stark-shark/nodovi-agent/internal/proto"
 )
 
-// Fleet management: an admin asks this machine to load or unload a model the
-// backend already knows. The owner must opt in (remote_model_control) and the
-// backend must support it (llama.cpp router mode). Only ids from the backend's
-// own list are accepted, so a request can never name a file or a URL.
+// Fleet management: an admin asks this machine to load, unload or delete a
+// model. Allowed unless the owner set remote_management to "off"; load and
+// unload need llama.cpp in router mode. Load/unload accept only ids from the
+// backend's own list, and delete only a plain model name inside the models
+// folder, so a request can never name a path or a URL.
 
 const maxCtlConcurrent = 2
 
@@ -28,7 +31,7 @@ type ModelController interface {
 // controls lists the remote controls this machine currently allows.
 func (s *session) controls() []string {
 	mc, ok := s.c.backend.(ModelController)
-	if ok && s.c.cfg.Policy.Get().RemoteModelControl && mc.CanControlModels() {
+	if ok && s.c.cfg.Policy.Get().RemoteModels() && mc.CanControlModels() {
 		return []string{proto.ControlModels}
 	}
 	return nil
@@ -45,11 +48,16 @@ func (s *session) acceptModelCtl(ctx context.Context, r proto.Req) {
 	}
 	veto := s.c.cfg.Policy.Get()
 	mc, ok := s.c.backend.(ModelController)
-	if !veto.RemoteModelControl {
-		reject(proto.ErrPolicyDenied, "this machine's owner hasn't allowed remote model control", 403)
+	if !veto.RemoteModels() {
+		reject(proto.ErrPolicyDenied, "this machine's owner has turned off remote management", 403)
 		return
 	}
-	if !ok || !mc.CanControlModels() {
+	if r.Op == proto.OpModelDelete {
+		if s.c.cfg.Manager == nil {
+			reject(proto.ErrOpNotAllowed, "this machine's agent doesn't manage a models folder", 400)
+			return
+		}
+	} else if !ok || !mc.CanControlModels() {
 		reject(proto.ErrOpNotAllowed, "this machine's model server can't load or unload models (needs llama-server in router mode)", 400)
 		return
 	}
@@ -57,11 +65,24 @@ func (s *session) acceptModelCtl(ctx context.Context, r proto.Req) {
 		reject(proto.ErrPolicyDenied, "the model isn't allowed on this machine", 403)
 		return
 	}
+	if r.Op == proto.OpModelDelete {
+		s.runCtl(ctx, r, func(rctx context.Context) { s.handleDelete(ctx, rctx, r, mc, body.Model) })
+		return
+	}
 	if r.Op == proto.OpModelLoad {
 		if ok, why := veto.Serving(time.Now()); !ok {
 			reject(proto.ErrBackendUnavailable, "node unavailable: "+why, 503)
 			return
 		}
+	}
+	s.runCtl(ctx, r, func(rctx context.Context) { s.handleModelCtl(ctx, rctx, r, mc, body.Model) })
+}
+
+// runCtl tracks a model action like a request (cancellable, limited to
+// maxCtlConcurrent at once) and runs it in the background.
+func (s *session) runCtl(ctx context.Context, r proto.Req, fn func(rctx context.Context)) {
+	reject := func(code, msg string, status int) {
+		_ = s.send(ctx, proto.Error{Type: proto.TError, RID: r.RID, Code: code, Message: msg, Status: status})
 	}
 	deadline := time.Duration(r.DeadlineMS) * time.Millisecond
 	if deadline <= 0 || deadline > s.c.cfg.MaxDeadline {
@@ -92,7 +113,7 @@ func (s *session) acceptModelCtl(ctx context.Context, r proto.Req) {
 			s.mu.Unlock()
 			s.finish(r.RID)
 		}()
-		s.handleModelCtl(ctx, rctx, r, mc, body.Model)
+		fn(rctx)
 	}()
 }
 
@@ -145,4 +166,32 @@ func (s *session) handleModelCtl(sctx, rctx context.Context, r proto.Req, mc Mod
 	_ = s.send(sctx, proto.Chunk{Type: proto.TChunk, RID: r.RID, Seq: 1, Data: `{"ok":true}`})
 	_ = s.send(sctx, proto.End{Type: proto.TEnd, RID: r.RID, Timings: proto.Timings{TotalMS: time.Since(t0).Milliseconds()}})
 	log.Info("model change requested", "ms", time.Since(t0).Milliseconds())
+}
+
+// handleDelete unloads the model if it's loaded, then removes its files.
+func (s *session) handleDelete(sctx, rctx context.Context, r proto.Req, mc ModelController, id string) {
+	t0 := time.Now()
+	if mc != nil && mc.CanControlModels() {
+		uctx, cancel := context.WithTimeout(rctx, 30*time.Second)
+		_ = mc.UnloadModel(uctx, id) // fine if it wasn't loaded
+		cancel()
+	}
+	if err := s.c.cfg.Manager.Delete(id, manage.FromDashboard); err != nil {
+		code, status := proto.ErrBackend, 400
+		if strings.HasPrefix(err.Error(), "no model named") {
+			code, status = proto.ErrModelNotFound, 404
+		}
+		_ = s.send(sctx, proto.Error{Type: proto.TError, RID: r.RID, Code: code, Message: err.Error(), Status: status})
+		return
+	}
+	s.fastUntil.Store(time.Now().Add(time.Minute).UnixMilli())
+	select {
+	case s.kick <- struct{}{}:
+	default:
+	}
+	if err := s.send(sctx, proto.Start{Type: proto.TStart, RID: r.RID, Status: 200, ContentType: "application/json"}); err != nil {
+		return
+	}
+	_ = s.send(sctx, proto.Chunk{Type: proto.TChunk, RID: r.RID, Seq: 1, Data: `{"ok":true}`})
+	_ = s.send(sctx, proto.End{Type: proto.TEnd, RID: r.RID, Timings: proto.Timings{TotalMS: time.Since(t0).Milliseconds()}})
 }

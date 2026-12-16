@@ -18,6 +18,17 @@ const (
 	TCancel  = "cancel"
 	TDrain   = "drain"
 	TApprove = "approve"
+	// TKeysGet asks for the provider keys assigned to this machine; the relay
+	// answers with TKeys (envelopes only this machine can open).
+	TKeysGet = "keys.get"
+	TKeys    = "keys"
+	// Machine setup (llama.cpp settings, models to download): the agent asks
+	// with config.get on connect and every few minutes, the relay also pushes
+	// config when it changes, and the agent answers with config.status (and
+	// sends it again as downloads progress).
+	TConfigGet    = "config.get"
+	TConfig       = "config"
+	TConfigStatus = "config.status"
 )
 
 // Allowlisted operations. Anything else is rejected by the agent.
@@ -33,6 +44,8 @@ const (
 	// already knows (fleet management). Owner opt-in: remote_model_control.
 	OpModelLoad   = "model.load"
 	OpModelUnload = "model.unload"
+	// OpModelDelete removes a model from the models folder (remote management).
+	OpModelDelete = "model.delete"
 )
 
 // ControlModels in Advert.Control means the owner allows remote model load/unload
@@ -56,6 +69,9 @@ type Hello struct {
 	Backend        Backend `json:"backend"`
 	MaxConcurrency int     `json:"max_concurrency"`
 	HW             *HW     `json:"hw,omitempty"`
+	// EncKey is this machine's X25519 public key (base64url) for provider-key
+	// delivery. Public; the private half never leaves the machine.
+	EncKey string `json:"enc_key,omitempty"`
 }
 
 // HW is display-only machine info shown to the owner in the dashboard.
@@ -210,4 +226,43 @@ type Cancel struct {
 
 type Drain struct {
 	Type string `json:"type"`
+}
+
+type KeysGet struct {
+	Type string `json:"type"`
+}
+
+// DeliveredKey is one assigned provider key, sealed to this machine
+// (see internal/keybox).
+type DeliveredKey struct {
+	ID       string `json:"id"`
+	Provider string `json:"provider"`
+	Label    string `json:"label"`
+	BaseURL  string `json:"base_url,omitempty"`
+	Envelope string `json:"envelope"`
+}
+
+// Keys is the full set of keys assigned to this machine right now; keys
+// missing from it are no longer assigned.
+type Keys struct {
+	Type string         `json:"type"`
+	Keys []DeliveredKey `json:"keys"`
+}
+
+type ConfigGet struct {
+	Type string `json:"type"`
+}
+
+// Config carries the machine setup saved in the dashboard (see
+// internal/manage.Config). Null means none has been saved.
+type Config struct {
+	Type   string          `json:"type"`
+	Config json.RawMessage `json:"config"`
+}
+
+// ConfigStatus reports the setup in effect and download progress (see
+// internal/manage.Status).
+type ConfigStatus struct {
+	Type   string `json:"type"`
+	Status any    `json:"status"`
 }

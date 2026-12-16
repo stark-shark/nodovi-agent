@@ -1,0 +1,55 @@
+:root {
+  --bg: #F3F5F4; --card: #FDFEFD; --well: #ECF0EE; --text: #141917; --muted: #4F5955;
+  --border: #DCE1DF; --field: #848F8B; --accent: #EE9A24; --accent-fg: #1A1205; --accent-text: #8F5306;
+  --ok: #1F7A4D; --bad: #B3261E; --soft: rgb(238 154 36 / 0.14);
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #121817; --card: #18201E; --well: #0D1211; --text: #E4EAE7; --muted: #A0AAA6;
+    --border: #26302D; --field: #5A6662; --accent: #F5B04C; --accent-fg: #1A1206; --accent-text: #F7BE6A;
+    --ok: #5FD39A; --bad: #FF8A80; --soft: rgb(245 176 76 / 0.14);
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+.top { display: flex; align-items: center; justify-content: space-between; padding: 14px 24px; border-bottom: 1px solid var(--border); background: var(--card); position: sticky; top: 0; }
+.brand { font-weight: 600; display: flex; align-items: center; gap: 8px; }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
+main { max-width: 880px; margin: 0 auto; padding: 24px 16px 64px; display: grid; gap: 16px; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 20px; }
+h2 { font-size: 17px; margin: 0 0 4px; }
+.muted { color: var(--muted); margin: 0; font-size: 14px; }
+.head { display: flex; justify-content: space-between; align-items: start; margin-bottom: 12px; }
+.list { list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 8px; }
+.list:empty { display: none; }
+.item { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--well); }
+.item .name { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; word-break: break-all; }
+.item .sub { font-size: 13px; color: var(--muted); }
+.grow { flex: 1; min-width: 0; }
+.bar { height: 6px; background: var(--border); border-radius: 99px; overflow: hidden; margin-top: 6px; }
+.bar > i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .4s ease; }
+.row { display: flex; gap: 8px; margin-top: 12px; }
+.row input { flex: 1; }
+.grid2, .grid3 { display: grid; gap: 12px; margin-top: 12px; }
+.grid2 { grid-template-columns: 1fr 1fr; }
+.grid3 { grid-template-columns: repeat(3, 1fr); }
+.span3 { grid-column: 1 / -1; }
+.end { display: flex; justify-content: flex-end; align-items: center; gap: 12px; grid-column: 1 / -1; }
+@media (max-width: 640px) { .grid2, .grid3 { grid-template-columns: 1fr; } }
+label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+input, select { font: inherit; color: var(--text); background: var(--card); border: 1px solid var(--field); border-radius: 8px; padding: 8px 10px; min-height: 38px; }
+input:focus-visible, select:focus-visible, button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.btn { font: inherit; font-weight: 500; cursor: pointer; border-radius: 8px; padding: 8px 14px; min-height: 38px; border: 1px solid var(--field); background: var(--card); color: var(--text); transition: transform .1s ease, background .15s; }
+.btn:active { transform: scale(.97); }
+.btn.primary { background: var(--accent); color: var(--accent-fg); border-color: transparent; }
+.btn.small { min-height: 32px; padding: 4px 10px; font-size: 13px; }
+.btn.danger { color: var(--bad); }
+.btn:disabled { opacity: .55; cursor: default; }
+.pill { font-size: 13px; padding: 3px 10px; border-radius: 99px; border: 1px solid var(--border); color: var(--muted); }
+.pill.ok { color: var(--ok); }
+.pill.bad { color: var(--bad); }
+.banner { background: var(--soft); border: 1px solid var(--accent); color: var(--text); border-radius: 8px; padding: 10px 12px; margin: 0; }
+.manual { margin-top: 14px; }
+.manual summary { cursor: pointer; color: var(--accent-text); font-size: 14px; }
+.files { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; }

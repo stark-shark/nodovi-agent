@@ -1,6 +1,8 @@
 package bot
 
 import (
+	"github.com/stark-shark/nodovi-agent/internal/keybox"
+
 	"bufio"
 	"bytes"
 	"context"
@@ -23,15 +25,27 @@ import (
 //	  "anthropic": {"api_key_env": "ANTHROPIC_API_KEY"},
 //	  "openai":    {"api_key_file": "/etc/nodovi/openai.key"}
 //	},
+//
+// or, for a key the organization assigned to this machine in the dashboard
+// (delivered encrypted to this machine, held in memory only):
+//
+//	"openai": {"nodovi_key": "<key label>"}
+//
+// The "openai" provider speaks the OpenAI-compatible API, so a delivered
+// OpenRouter, Groq, Mistral, Gemini or custom key works through it too.
+//
 //	"bots": {
 //	  "claude": {"model": "anthropic:claude-opus-5-5", "mcp": ["files"]}
 //	}
 //
 // The key is read on this machine at call time and sent only to that
-// provider; Nodovi's cloud never sees it.
+// provider.
 type Provider struct {
 	APIKeyEnv  string `json:"api_key_env,omitempty"`
 	APIKeyFile string `json:"api_key_file,omitempty"`
+	// NodoviKey names a provider key (by its label in the dashboard) that
+	// the organization assigned to this machine.
+	NodoviKey string `json:"nodovi_key,omitempty"`
 	// BaseURL overrides the provider's API address (an https URL, or http on
 	// loopback for a local proxy or tests).
 	BaseURL string `json:"base_url,omitempty"`
@@ -71,13 +85,22 @@ func (p Provider) validate(name string) error {
 	if !known {
 		return fmt.Errorf("provider %q: must be one of %s", name, strings.Join(CloudProviders, ", "))
 	}
-	if p.APIKeyEnv != "" && p.APIKeyFile != "" {
-		return fmt.Errorf("provider %q: set api_key_env or api_key_file, not both", name)
+	set := 0
+	for _, v := range []string{p.APIKeyEnv, p.APIKeyFile, p.NodoviKey} {
+		if v != "" {
+			set++
+		}
 	}
-	// Anthropic may use neither: the SDK then finds ANTHROPIC_API_KEY or an
+	if set > 1 {
+		return fmt.Errorf("provider %q: set only one of api_key_env, api_key_file or nodovi_key", name)
+	}
+	// Anthropic may use none: the SDK then finds ANTHROPIC_API_KEY or an
 	// `ant auth login` profile on this machine.
-	if name != "anthropic" && p.APIKeyEnv == "" && p.APIKeyFile == "" {
-		return fmt.Errorf("provider %q: set api_key_env or api_key_file", name)
+	if name != "anthropic" && set == 0 {
+		return fmt.Errorf("provider %q: set api_key_env, api_key_file or nodovi_key", name)
+	}
+	if len(p.NodoviKey) > 80 {
+		return fmt.Errorf("provider %q: nodovi_key is a key label, or <provider>/<label>", name)
 	}
 	if p.MaxTokens < 0 || p.MaxTokens > 128000 {
 		return fmt.Errorf("provider %q: max_tokens must be 0-128000", name)
@@ -112,7 +135,64 @@ func isLoopback(h string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// openAICompatible are the dashboard providers a policy "openai" provider can
+// use, with their API addresses ("custom" keys carry their own).
+var openAICompatible = map[string]string{
+	"openai":     "https://api.openai.com/v1",
+	"openrouter": "https://openrouter.ai/api/v1",
+	"groq":       "https://api.groq.com/openai/v1",
+	"mistral":    "https://api.mistral.ai/v1",
+	"google":     "https://generativelanguage.googleapis.com/v1beta/openai",
+	"xai":        "https://api.x.ai/v1",
+	"custom":     "",
+}
+
+// delivered returns the assigned key named by NodoviKey and the API address
+// to use with it (the policy's base_url wins when set).
+func (p Provider) delivered(name string) (key, base string, err error) {
+	usable := func(prov string) bool {
+		if name == "anthropic" {
+			return prov == "anthropic"
+		}
+		_, ok := openAICompatible[prov]
+		return ok
+	}
+	k, err := keys.Find(p.NodoviKey, usable)
+	if errors.Is(err, keybox.ErrAmbiguous) {
+		return "", "", fmt.Errorf("several provider keys are labelled %q; name one as \"<provider>/<label>\", e.g. \"openrouter/%s\"", p.NodoviKey, p.NodoviKey)
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("the provider key %q isn't assigned to this machine yet (assign it in the dashboard under API keys → Provider keys)", p.NodoviKey)
+	}
+	switch name {
+	case "anthropic":
+		if k.Provider != "anthropic" {
+			return "", "", fmt.Errorf("the provider key %q is a %s key, not an Anthropic key", p.NodoviKey, k.Provider)
+		}
+	default:
+		def, ok := openAICompatible[k.Provider]
+		if !ok {
+			return "", "", fmt.Errorf("the provider key %q is a %s key, which the %s provider can't use", p.NodoviKey, k.Provider, name)
+		}
+		base = def
+		if k.Provider == "custom" {
+			base = k.BaseURL
+		}
+	}
+	if p.BaseURL != "" {
+		base = p.BaseURL
+	}
+	if k.Secret() == "" || strings.ContainsAny(k.Secret(), "\r\n") {
+		return "", "", fmt.Errorf("the provider key %q is empty or malformed", p.NodoviKey)
+	}
+	return k.Secret(), base, nil
+}
+
 func (p Provider) apiKey(name string) (string, error) {
+	if p.NodoviKey != "" {
+		k, _, err := p.delivered(strings.ToLower(name))
+		return k, err
+	}
 	var k string
 	if p.APIKeyEnv != "" {
 		k = os.Getenv(p.APIKeyEnv)
@@ -183,15 +263,24 @@ type openAIModel struct {
 var cloudHTTP = &http.Client{Timeout: 10 * time.Minute}
 
 func newOpenAICloud(p Provider, model string, maxTokensCap int) *openAIModel {
-	base := strings.TrimRight(p.BaseURL, "/")
-	if base == "" {
-		base = "https://api.openai.com/v1"
-	}
 	m := &openAIModel{model: model, label: "OpenAI", maxTokens: p.maxTokens(maxTokensCap)}
 	m.post = func(ctx context.Context, body json.RawMessage) (*http.Response, error) {
-		key, err := p.apiKey("OpenAI")
+		// Resolved per call: a delivered key can arrive, change or go away
+		// while the agent runs.
+		base := p.BaseURL
+		var key string
+		var err error
+		if p.NodoviKey != "" {
+			key, base, err = p.delivered("openai")
+		} else {
+			key, err = p.apiKey("OpenAI")
+		}
 		if err != nil {
 			return nil, err
+		}
+		base = strings.TrimRight(base, "/")
+		if base == "" {
+			base = "https://api.openai.com/v1"
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/chat/completions", bytes.NewReader(body))
 		if err != nil {
@@ -333,3 +422,6 @@ func (m *openAIModel) Step(ctx context.Context, req StepRequest, onText func(str
 }
 
 var errRefused = errors.New("the model declined this request")
+
+// keys is where delivered provider keys are looked up (tests swap it).
+var keys = keybox.Default

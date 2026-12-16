@@ -4,6 +4,7 @@ package relay
 
 import (
 	"context"
+	"crypto/ecdh"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +26,8 @@ import (
 	"github.com/stark-shark/nodovi-agent/internal/backend"
 	"github.com/stark-shark/nodovi-agent/internal/bot"
 	"github.com/stark-shark/nodovi-agent/internal/harness"
+	"github.com/stark-shark/nodovi-agent/internal/keybox"
+	"github.com/stark-shark/nodovi-agent/internal/manage"
 	"github.com/stark-shark/nodovi-agent/internal/mcp"
 	"github.com/stark-shark/nodovi-agent/internal/policy"
 	"github.com/stark-shark/nodovi-agent/internal/proto"
@@ -57,8 +60,21 @@ type Config struct {
 	BotKeepalive  time.Duration // SSE keepalive interval while a bot turn is quiet (default 5s)
 	DrainTimeout  time.Duration // default 30s
 
+	// EncKey is this machine's key pair for provider-key delivery. Nil turns
+	// delivery off (no public key is sent, no keys are asked for).
+	EncKey *ecdh.PrivateKey
+	// Keys receives delivered provider keys (default keybox.Default).
+	Keys *keybox.Store
+	// KeysRefresh is how often assigned keys are re-fetched (default 5m), so
+	// unassigning a key reaches the machine within that time.
+	KeysRefresh time.Duration
+
 	// Policy is the owner's local veto. Nil means the permissive default.
 	Policy *policy.Store
+
+	// Manager holds this machine's model setup. Nil turns remote setup off
+	// (no config.get is sent).
+	Manager *manage.Manager
 }
 
 func (c *Config) defaults() {
@@ -69,6 +85,7 @@ func (c *Config) defaults() {
 	}
 	set(&c.PingInterval, 20*time.Second)
 	set(&c.AdvertPoll, 15*time.Second)
+	set(&c.KeysRefresh, 5*time.Minute)
 	set(&c.AdvertRefresh, 10*time.Minute)
 	set(&c.FlushInterval, 50*time.Millisecond)
 	set(&c.BackoffMin, 500*time.Millisecond)
@@ -116,7 +133,20 @@ type Client struct {
 	mcpPool *mcp.Pool
 
 	// Stats (exposed for tests / status).
-	Connects atomic.Int64
+	Connects   atomic.Int64
+	keysLogged atomic.Bool
+
+	// statusKick asks the connected session to send a config.status.
+	statusKick chan struct{}
+}
+
+// StatusChanged makes the connected session report the machine setup
+// (wire it to manage.Manager.OnChange).
+func (c *Client) StatusChanged() {
+	select {
+	case c.statusKick <- struct{}{}:
+	default:
+	}
 }
 
 func New(cfg Config, b Backend, log *slog.Logger) *Client {
@@ -124,7 +154,7 @@ func New(cfg Config, b Backend, log *slog.Logger) *Client {
 	if cfg.Policy == nil {
 		cfg.Policy, _ = policy.NewStore("", log)
 	}
-	return &Client{cfg: cfg, backend: b, log: log, mcpPool: mcp.NewPool(5 * time.Minute)}
+	return &Client{cfg: cfg, backend: b, log: log, mcpPool: mcp.NewPool(5 * time.Minute), statusKick: make(chan struct{}, 1)}
 }
 
 // Run connects and reconnects until ctx is cancelled. On cancellation it sends
@@ -201,7 +231,7 @@ func (c *Client) session(ctx context.Context) error {
 	defer cancel()
 
 	if err := s.send(ctx, proto.Hello{Type: proto.THello, V: proto.Version, AgentVersion: c.cfg.AgentVersion,
-		Backend: proto.Backend{Kind: c.backend.Kind()}, MaxConcurrency: c.cfg.MaxConcurrency, HW: c.cfg.HW}); err != nil {
+		Backend: proto.Backend{Kind: c.backend.Kind()}, MaxConcurrency: c.cfg.MaxConcurrency, HW: c.cfg.HW, EncKey: c.encPub()}); err != nil {
 		return err
 	}
 	var w proto.Welcome
@@ -214,7 +244,13 @@ func (c *Client) session(ctx context.Context) error {
 	}
 	c.log.Info("relay connected", "session", w.SessionID, "max_concurrency", s.maxConc)
 
-	errc := make(chan error, 3)
+	errc := make(chan error, 6)
+	if c.cfg.EncKey != nil {
+		go func() { errc <- s.keysLoop(sctx) }()
+	}
+	if c.cfg.Manager != nil {
+		go func() { errc <- s.configLoop(sctx) }()
+	}
 	go func() { errc <- s.pingLoop(sctx) }()
 	go func() { errc <- s.advertLoop(sctx) }()
 	go func() { errc <- s.readLoop(sctx) }()
@@ -393,6 +429,16 @@ func (s *session) readLoop(ctx context.Context) error {
 					}
 				}
 			}
+		case proto.TKeys:
+			var k proto.Keys
+			if json.Unmarshal(b, &k) == nil {
+				s.c.storeKeys(k.Keys)
+			}
+		case proto.TConfig:
+			var cf proto.Config
+			if json.Unmarshal(b, &cf) == nil {
+				s.c.applyConfig(cf.Config)
+			}
 		case proto.TCancel:
 			var cf proto.Cancel
 			if json.Unmarshal(b, &cf) == nil {
@@ -416,7 +462,7 @@ func (s *session) accept(ctx context.Context, r proto.Req) {
 		s.acceptMCP(ctx, r)
 		return
 	}
-	if r.Op == proto.OpModelLoad || r.Op == proto.OpModelUnload {
+	if r.Op == proto.OpModelLoad || r.Op == proto.OpModelUnload || r.Op == proto.OpModelDelete {
 		s.acceptModelCtl(ctx, r)
 		return
 	}
@@ -852,4 +898,62 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n]
+}
+
+func (c *Client) encPub() string {
+	if c.cfg.EncKey == nil {
+		return ""
+	}
+	return keybox.PublicKey(c.cfg.EncKey)
+}
+
+func (c *Client) keyStore() *keybox.Store {
+	if c.cfg.Keys != nil {
+		return c.cfg.Keys
+	}
+	return keybox.Default
+}
+
+// keysLoop asks for this machine's assigned provider keys now and then
+// every KeysRefresh.
+func (s *session) keysLoop(ctx context.Context) error {
+	t := time.NewTicker(s.c.cfg.KeysRefresh)
+	defer t.Stop()
+	for {
+		if err := s.send(ctx, proto.KeysGet{Type: proto.TKeysGet}); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
+// storeKeys opens each envelope with this machine's private key and replaces
+// the in-memory set. Envelopes that don't open are skipped (and logged by
+// label only); keys never touch disk or logs.
+func (c *Client) storeKeys(in []proto.DeliveredKey) {
+	if c.cfg.EncKey == nil {
+		return
+	}
+	if len(in) > 50 {
+		in = in[:50]
+	}
+	out := make([]keybox.Key, 0, len(in))
+	for _, d := range in {
+		secret, err := keybox.Open(c.cfg.EncKey, c.cfg.NodeID, d.ID, d.Envelope)
+		if err != nil {
+			c.log.Warn("provider key didn't open on this machine", "label", d.Label, "err", err)
+			continue
+		}
+		out = append(out, keybox.NewKey(d.ID, d.Provider, d.Label, d.BaseURL, secret))
+	}
+	st := c.keyStore()
+	before := strings.Join(st.Labels(), ",")
+	st.Replace(out)
+	if after := strings.Join(st.Labels(), ","); after != before || !c.keysLogged.Swap(true) {
+		c.log.Info("provider keys assigned to this machine", "count", len(out), "labels", after)
+	}
 }
