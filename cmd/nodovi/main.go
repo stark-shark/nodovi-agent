@@ -25,10 +25,12 @@ import (
 
 	"github.com/stark-shark/nodovi-agent/internal/backend"
 	"github.com/stark-shark/nodovi-agent/internal/enroll"
+	"github.com/stark-shark/nodovi-agent/internal/home"
 	"github.com/stark-shark/nodovi-agent/internal/keybox"
 	"github.com/stark-shark/nodovi-agent/internal/llama"
 	"github.com/stark-shark/nodovi-agent/internal/local"
 	"github.com/stark-shark/nodovi-agent/internal/manage"
+	"github.com/stark-shark/nodovi-agent/internal/notice"
 	"github.com/stark-shark/nodovi-agent/internal/policy"
 	"github.com/stark-shark/nodovi-agent/internal/proto"
 	"github.com/stark-shark/nodovi-agent/internal/pull"
@@ -348,12 +350,13 @@ func serve(ctx context.Context, log *slog.Logger, c *common, relayURL, nodeID, t
 		HW:             hw(*c.noHostname),
 		EncKey:         enc,
 		Manager:        mgr,
+		NoticePath:     notice.DefaultPath(),
 	}, b, log)
 	mgr.OnChange = cl.StatusChanged
 	puller.OnChange = cl.StatusChanged
 	if *c.panel {
 		go func() {
-			if err := local.Serve(ctx, local.Options{Manager: mgr, Policy: pol, StatePath: local.DefaultStatePath(), Version: version, Log: log}); err != nil {
+			if err := local.Serve(ctx, local.Options{Manager: mgr, Policy: pol, StatePath: local.DefaultStatePath(), NoticePath: notice.DefaultPath(), Version: version, Log: log}); err != nil {
 				log.Warn("local panel not started", "err", err)
 			}
 		}()
@@ -384,6 +387,10 @@ func status(args []string) int {
 		return 1
 	}
 	fmt.Printf("Machine:   %s\nAPI:       %s\nConnected: %s\nFile:      %s\n", creds.NodeID, creds.APIURL, creds.CreatedAt.Format(time.RFC1123), *path)
+	if n := notice.Load(notice.DefaultPath()); n != nil {
+		fmt.Printf("\nDisconnected by Nodovi on %s:\n  %s\n", n.At.Local().Format(time.RFC1123), notice.Human(n.Reason))
+		return 1
+	}
 	return 0
 }
 
@@ -395,17 +402,12 @@ func logout(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	notice.Clear(notice.DefaultPath())
 	fmt.Println("Credentials removed. To revoke this machine everywhere, also revoke it in the dashboard.")
 	return 0
 }
 
-func defaultPolicyPath() string {
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(dir, "nodovi", "policy.json")
-}
+func defaultPolicyPath() string { return home.Path("policy.json") }
 
 func envOr(k, d string) string {
 	if v := os.Getenv(k); v != "" {

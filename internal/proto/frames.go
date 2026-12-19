@@ -29,7 +29,18 @@ const (
 	TConfigGet    = "config.get"
 	TConfig       = "config"
 	TConfigStatus = "config.status"
+	// TDeprovisioned is the relay's last frame before it closes the
+	// connection: the machine was removed or its organization suspended or
+	// deleted. A notice only.
+	TDeprovisioned = "deprovisioned"
 )
+
+// Deprovisioned says why the relay is disconnecting this machine for good.
+type Deprovisioned struct {
+	Type    string `json:"type"`
+	Reason  string `json:"reason"` // removed | org_suspended | org_deleted
+	Message string `json:"message,omitempty"`
+}
 
 // Allowlisted operations. Anything else is rejected by the agent.
 const (

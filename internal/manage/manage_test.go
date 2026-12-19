@@ -3,6 +3,7 @@ package manage
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stark-shark/nodovi-agent/internal/llama"
@@ -30,7 +31,7 @@ func TestApplySavesAndReloads(t *testing.T) {
 	if got.Version != 3 || got.Llama.CtxSize != 16384 || *got.Llama.GPULayers != 99 || len(got.Pull) != 1 {
 		t.Fatalf("reloaded %+v", got)
 	}
-	if st, _ := os.Stat(m.Path); st.Mode().Perm() != 0o600 {
+	if st, _ := os.Stat(m.Path); runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
 		t.Fatalf("mode %v", st.Mode())
 	}
 }

@@ -93,6 +93,24 @@ only the machines an admin assigns them to, directly or by tag.
 - The agent keeps opened keys in memory only and uses one only where the
   machine's policy names it (`"nodovi_key": "<label>"`).
 
+## Deprovisioning (`deprovisioned`)
+
+When a machine is removed (by its owner or Nodovi staff), or its organization
+is suspended or scheduled for deletion, the relay sends one final frame and
+closes the connection with code 4003:
+
+```json
+{"type": "deprovisioned", "reason": "removed", "message": "This machine was removed from its Nodovi organization, so it was disconnected."}
+```
+
+`reason` is `removed`, `org_suspended` or `org_deleted`. Reconnects are then
+refused with `{"error": {"code": "machine_deprovisioned", "reason": "…"}}`
+(HTTP 401 for `removed`, 403 otherwise). The agent logs the message, stops its
+reconnect loop (`removed`: until restarted; the organization reasons: one try
+every 15 minutes, in case it's restored) and shows the notice in
+`nodovi status` and the local panel. It is a notice only: nothing runs on the
+machine because of it.
+
 ## Enrollment (HTTP, before the WebSocket exists)
 
 Device-code flow used by `nodovi up`. Both endpoints are unauthenticated and

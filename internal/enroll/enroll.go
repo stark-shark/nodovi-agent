@@ -17,6 +17,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/stark-shark/nodovi-agent/internal/home"
 )
 
 // Credentials identify this machine to the relay. The token is a secret.
@@ -30,14 +32,8 @@ type Credentials struct {
 	EncKey string `json:"enc_key,omitempty"`
 }
 
-// DefaultPath is <user config dir>/nodovi/credentials.json.
-func DefaultPath() string {
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(dir, "nodovi", "credentials.json")
-}
+// DefaultPath is <user config dir>/nodovi/credentials.json (or under NODOVI_HOME).
+func DefaultPath() string { return home.Path("credentials.json") }
 
 var ErrNoCredentials = errors.New("no saved credentials")
 

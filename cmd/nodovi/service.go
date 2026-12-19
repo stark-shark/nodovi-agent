@@ -17,6 +17,7 @@ import (
 	"github.com/kardianos/service"
 
 	"github.com/stark-shark/nodovi-agent/internal/enroll"
+	"github.com/stark-shark/nodovi-agent/internal/home"
 )
 
 // Background service management:
@@ -27,7 +28,7 @@ import (
 // By default macOS and Linux install a per-user service (LaunchAgent /
 // systemd --user, no sudo). --system installs a machine-wide service that
 // starts at boot and runs as the invoking user (via sudo). Windows always uses
-// a machine service.
+// a machine service (LocalSystem) that uses the installing user's data folder.
 
 const serviceName = "nodovi"
 
@@ -43,7 +44,14 @@ func serviceConfig(system bool, args []string) *service.Config {
 			"RunAtLoad": true,     // launchd
 		},
 	}
-	if runtime.GOOS != "windows" {
+	if runtime.GOOS == "windows" {
+		// The Windows service runs as LocalSystem, whose config dir is the
+		// system profile. Point it at the installing user's data folder so it
+		// finds the same llama.cpp, models, machine setup and local panel state.
+		if d := home.Dir(); d != "" {
+			cfg.EnvVars = map[string]string{home.Env: d}
+		}
+	} else {
 		if system {
 			if u := os.Getenv("SUDO_USER"); u != "" && u != "root" {
 				cfg.UserName = u // don't run inference plumbing as root
@@ -129,8 +137,8 @@ func serviceCmd(args []string) int {
 	switch action {
 	case "install":
 		if *dryRun {
-			fmt.Printf("platform: %s\nname: %s\nuser service: %v\nuser: %q\ncommand: %s %s\n",
-				s.Platform(), cfg.Name, cfg.Option["UserService"] == true, cfg.UserName, exePath(), strings.Join(cfg.Arguments, " "))
+			fmt.Printf("platform: %s\nname: %s\nuser service: %v\nuser: %q\nenv: %v\ncommand: %s %s\n",
+				s.Platform(), cfg.Name, cfg.Option["UserService"] == true, cfg.UserName, cfg.EnvVars, exePath(), strings.Join(cfg.Arguments, " "))
 			return 0
 		}
 		// Enroll first (interactive) so the service never has to.

@@ -89,6 +89,13 @@ function render(st) {
     ? "On. People who manage this machine in your Nodovi dashboard can download, switch and delete models and change these settings. Nothing from the dashboard can run other programs here. To turn it off, set \"remote_management\": \"off\" in your policy file."
     : "Off. Only you, on this computer, can change models and settings. To turn it on, remove \"remote_management\": \"off\" from your policy file.";
   if (st.state === "error" && st.error) showError("Last change from the dashboard wasn't applied: " + st.error);
+  const dep = $("#deprovisioned");
+  dep.hidden = !st.deprovisioned;
+  if (st.deprovisioned) {
+    dep.textContent = "Disconnected by Nodovi: " + st.deprovisioned.message;
+    $("#conn").textContent = "Disconnected";
+    $("#conn").className = "pill bad";
+  }
 }
 
 async function refresh() {

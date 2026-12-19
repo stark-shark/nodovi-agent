@@ -27,6 +27,7 @@ import (
 
 	"github.com/stark-shark/nodovi-agent/internal/llama"
 	"github.com/stark-shark/nodovi-agent/internal/manage"
+	"github.com/stark-shark/nodovi-agent/internal/notice"
 	"github.com/stark-shark/nodovi-agent/internal/policy"
 	"github.com/stark-shark/nodovi-agent/internal/pull"
 )
@@ -69,9 +70,11 @@ type Options struct {
 	Manager   *manage.Manager
 	Policy    *policy.Store
 	StatePath string
-	Version   string
-	Log       *slog.Logger
-	Port      int // 0 = DefaultPort, falling back to any free port
+	// NoticePath is where the relay's "deprovisioned" notice is kept (shown in the panel).
+	NoticePath string
+	Version    string
+	Log        *slog.Logger
+	Port       int // 0 = DefaultPort, falling back to any free port
 }
 
 // Serve runs the panel until ctx ends.
@@ -133,6 +136,16 @@ type PanelStatus struct {
 	Version string `json:"version"`
 	Remote  bool   `json:"remote"` // the dashboard may manage models
 	Policy  string `json:"policy_path,omitempty"`
+	// Deprovisioned is set when Nodovi disconnected this machine for good
+	// (removed, or its organization suspended or deleted).
+	Deprovisioned *PanelNotice `json:"deprovisioned,omitempty"`
+}
+
+// PanelNotice is the deprovision notice as the panel shows it.
+type PanelNotice struct {
+	Reason  string    `json:"reason"`
+	Message string    `json:"message"`
+	At      time.Time `json:"at"`
 }
 
 // Handler is the panel's HTTP handler (exported for tests).
@@ -157,6 +170,9 @@ func Handler(o Options, token string, port int) http.Handler {
 	}
 	mux.HandleFunc("GET /api/status", authed(func(w http.ResponseWriter, r *http.Request) {
 		st := PanelStatus{Status: o.Manager.Status(), Version: o.Version, Remote: true}
+		if n := notice.Load(o.NoticePath); n != nil {
+			st.Deprovisioned = &PanelNotice{Reason: n.Reason, Message: notice.Human(n.Reason), At: n.At}
+		}
 		if o.Policy != nil {
 			st.Remote = o.Policy.Get().RemoteModels()
 		}

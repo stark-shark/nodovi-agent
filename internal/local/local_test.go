@@ -6,8 +6,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stark-shark/nodovi-agent/internal/manage"
+	"github.com/stark-shark/nodovi-agent/internal/notice"
 )
 
 func setup(t *testing.T) (http.Handler, *manage.Manager) {
@@ -84,5 +86,22 @@ func TestHeaders(t *testing.T) {
 	w := do(h, "GET", "/", "127.0.0.1:47821", "", "")
 	if csp := w.Header().Get("content-security-policy"); !strings.Contains(csp, "frame-ancestors 'none'") || !strings.Contains(csp, "script-src 'self'") {
 		t.Fatalf("csp %q", csp)
+	}
+}
+
+func TestStatusShowsDeprovisionNotice(t *testing.T) {
+	d := t.TempDir()
+	m := &manage.Manager{Path: filepath.Join(d, "machine.json"), ModelsDir: filepath.Join(d, "models")}
+	np := filepath.Join(d, "deprovisioned.json")
+	h := Handler(Options{Manager: m, Version: "test", NoticePath: np}, "secret-token", 47821)
+	if w := do(h, "GET", "/api/status", "127.0.0.1:47821", "secret-token", ""); strings.Contains(w.Body.String(), "deprovisioned") {
+		t.Fatalf("no notice expected: %s", w.Body)
+	}
+	if err := notice.Save(np, notice.Notice{Reason: notice.OrgSuspended, Message: "<b>relay text</b>", At: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	w := do(h, "GET", "/api/status", "127.0.0.1:47821", "secret-token", "")
+	if !strings.Contains(w.Body.String(), `"reason":"org_suspended"`) || strings.Contains(w.Body.String(), "relay text") {
+		t.Fatalf("notice: %s", w.Body)
 	}
 }

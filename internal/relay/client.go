@@ -29,6 +29,7 @@ import (
 	"github.com/stark-shark/nodovi-agent/internal/keybox"
 	"github.com/stark-shark/nodovi-agent/internal/manage"
 	"github.com/stark-shark/nodovi-agent/internal/mcp"
+	"github.com/stark-shark/nodovi-agent/internal/notice"
 	"github.com/stark-shark/nodovi-agent/internal/policy"
 	"github.com/stark-shark/nodovi-agent/internal/proto"
 )
@@ -75,6 +76,14 @@ type Config struct {
 	// Manager holds this machine's model setup. Nil turns remote setup off
 	// (no config.get is sent).
 	Manager *manage.Manager
+
+	// NoticePath is where a "deprovisioned" notice is kept for `nodovi
+	// status` and the local panel (empty: not saved).
+	NoticePath string
+	// DeprovisionRetry is how often the agent checks again after its
+	// organization was suspended or scheduled for deletion (default 15m).
+	// A removed machine never reconnects until restarted.
+	DeprovisionRetry time.Duration
 }
 
 func (c *Config) defaults() {
@@ -94,6 +103,7 @@ func (c *Config) defaults() {
 	set(&c.BotDeadline, 30*time.Minute)
 	set(&c.BotKeepalive, 5*time.Second)
 	set(&c.DrainTimeout, 30*time.Second)
+	set(&c.DeprovisionRetry, 15*time.Minute)
 	if c.FlushBytes == 0 {
 		c.FlushBytes = 32 << 10
 	}
@@ -133,8 +143,9 @@ type Client struct {
 	mcpPool *mcp.Pool
 
 	// Stats (exposed for tests / status).
-	Connects   atomic.Int64
-	keysLogged atomic.Bool
+	Connects     atomic.Int64
+	keysLogged   atomic.Bool
+	deprovLogged atomic.Bool
 
 	// statusKick asks the connected session to send a config.status.
 	statusKick chan struct{}
@@ -180,6 +191,22 @@ func (c *Client) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
+		var dep *DeprovisionedError
+		if errors.As(err, &dep) {
+			// Not a network problem: don't hammer the relay.
+			c.deprovisioned(dep)
+			if dep.Reason == notice.Removed {
+				<-ctx.Done()
+				return nil
+			}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(c.cfg.DeprovisionRetry):
+			}
+			backoff = c.cfg.BackoffMin
+			continue
+		}
 		if time.Since(start) > time.Minute {
 			backoff = c.cfg.BackoffMin // connection was healthy; reset
 		}
@@ -213,6 +240,9 @@ func (c *Client) session(ctx context.Context) error {
 	conn, resp, err := websocket.Dial(dialCtx, c.cfg.RelayURL, &websocket.DialOptions{HTTPHeader: h})
 	if err != nil {
 		if resp != nil {
+			if dep := refusal(resp); dep != nil {
+				return dep
+			}
 			if resp.StatusCode == http.StatusUnauthorized {
 				return fmt.Errorf("relay rejected this machine's credential (revoked or unknown); run `nodovi logout` then `nodovi up` to reconnect")
 			}
@@ -243,6 +273,7 @@ func (c *Client) session(ctx context.Context) error {
 		s.maxConc = w.MaxConcurrency // relay may only narrow, never widen
 	}
 	c.log.Info("relay connected", "session", w.SessionID, "max_concurrency", s.maxConc)
+	notice.Clear(c.cfg.NoticePath) // connected again: any earlier notice is over
 
 	errc := make(chan error, 6)
 	if c.cfg.EncKey != nil {
@@ -443,6 +474,11 @@ func (s *session) readLoop(ctx context.Context) error {
 			var cf proto.Cancel
 			if json.Unmarshal(b, &cf) == nil {
 				s.cancel(cf.RID)
+			}
+		case proto.TDeprovisioned:
+			var d proto.Deprovisioned
+			if json.Unmarshal(b, &d) == nil {
+				return newDeprovisioned(d.Reason)
 			}
 		default:
 			s.c.log.Debug("ignoring frame", "type", env.Type)

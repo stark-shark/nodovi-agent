@@ -18,6 +18,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+
+	"github.com/stark-shark/nodovi-agent/internal/home"
 	"runtime"
 	"slices"
 	"sort"
@@ -27,14 +29,8 @@ import (
 )
 
 // DataDir is where the installer puts llama.cpp and where models live:
-// <user config dir>/nodovi (next to the agent's credentials).
-func DataDir() string {
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(dir, "nodovi")
-}
+// <user config dir>/nodovi (next to the agent's credentials), or NODOVI_HOME.
+func DataDir() string { return home.Dir() }
 
 // DefaultModelsDir is the folder served in router mode.
 func DefaultModelsDir() string {
