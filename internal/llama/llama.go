@@ -50,38 +50,69 @@ func exeName() string {
 // ErrNotFound means no llama-server binary is installed.
 var ErrNotFound = errors.New("llama-server not found")
 
-// FindServer locates llama-server: $NODOVI_LLAMA_SERVER, then
-// <dataDir>/llama (the release zips nest it up to a few folders deep), then PATH.
-func FindServer(dataDir string) (string, error) {
+// FindServer locates llama-server: $NODOVI_LLAMA_SERVER, then the owner's
+// choice (the policy file's "llama_server", a file or folder), then the copy
+// the installer put in <dataDir>/llama, then PATH.
+func FindServer(dataDir, preferred string) (string, error) {
 	if p := os.Getenv("NODOVI_LLAMA_SERVER"); p != "" {
 		if isExec(p) {
 			return p, nil
 		}
 		return "", fmt.Errorf("NODOVI_LLAMA_SERVER=%s is not an executable file", p)
 	}
-	if dataDir != "" {
-		root := filepath.Join(dataDir, "llama")
-		var found string
-		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-			if err != nil || found != "" {
-				return nil
-			}
-			if d.IsDir() && strings.Count(strings.TrimPrefix(p, root), string(filepath.Separator)) > 3 {
-				return filepath.SkipDir
-			}
-			if !d.IsDir() && d.Name() == exeName() && isExec(p) {
-				found = p
-			}
-			return nil
-		})
-		if found != "" {
-			return found, nil
-		}
+	if preferred != "" {
+		return Resolve(preferred)
 	}
-	if p, err := exec.LookPath(exeName()); err == nil {
+	if p := Bundled(dataDir); p != "" {
+		return p, nil
+	}
+	if p := OnPath(); p != "" {
 		return p, nil
 	}
 	return "", ErrNotFound
+}
+
+// Resolve turns a llama-server file, or a folder that holds one, into the
+// executable's path.
+func Resolve(p string) (string, error) {
+	if st, err := os.Stat(p); err == nil && st.IsDir() {
+		p = filepath.Join(p, exeName())
+	}
+	if !isExec(p) {
+		return "", fmt.Errorf("%s is not a llama-server executable", p)
+	}
+	return p, nil
+}
+
+// Bundled is the llama-server the installer put in <dataDir>/llama (the
+// release zips nest it up to a few folders deep), or "".
+func Bundled(dataDir string) string {
+	if dataDir == "" {
+		return ""
+	}
+	root := filepath.Join(dataDir, "llama")
+	var found string
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || found != "" {
+			return nil
+		}
+		if d.IsDir() && strings.Count(strings.TrimPrefix(p, root), string(filepath.Separator)) > 3 {
+			return filepath.SkipDir
+		}
+		if !d.IsDir() && d.Name() == exeName() && isExec(p) {
+			found = p
+		}
+		return nil
+	})
+	return found
+}
+
+// OnPath is the llama-server on PATH, or "".
+func OnPath() string {
+	if p, err := exec.LookPath(exeName()); err == nil {
+		return p
+	}
+	return ""
 }
 
 func isExec(p string) bool {

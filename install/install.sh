@@ -87,11 +87,14 @@ llama_ok=""
 install_llama() {
   LREPO="https://github.com/ggml-org/llama.cpp"
   tag="${NODOVI_LLAMA_TAG:-}"
-  if [ -z "$tag" ]; then
-    # The /releases/latest page redirects to /releases/tag/<tag>.
-    tag="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$LREPO/releases/latest" 2>/dev/null | sed 's#.*/tag/##')"
+  if [ -n "$tag" ]; then
+    tags="$tag"
+  else
+    # Builds are tagged b<number>; GitHub's "latest" release isn't always one
+    # of them. Try the newest few (a new build uploads its files over a few minutes).
+    tags="$(curl -fsSL "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20" 2>/dev/null | tr ',' '\n' | sed -n 's/.*"tag_name": *"\(b[0-9][0-9]*\)".*/\1/p' | head -n 5)"
   fi
-  case "$tag" in b[0-9]*) ;; *) say "Couldn't find the latest llama.cpp release."; return 1 ;; esac
+  [ -n "$tags" ] || { say "Couldn't find a llama.cpp release."; return 1; }
 
   variant="${NODOVI_LLAMA_VARIANT:-}"
   if [ -z "$variant" ]; then
@@ -101,6 +104,8 @@ install_llama() {
     else variant=cpu; fi
   fi
   la=x64; [ "$arch" = arm64 ] && la=arm64
+  found=""
+  for tag in $tags; do
   extra=""
   case "$os/$variant" in
     darwin/*) asset="llama-$tag-bin-macos-$la.tar.gz" ;;
@@ -110,7 +115,12 @@ install_llama() {
   esac
 
   # Checksums come from GitHub's release metadata (sha256 digest per file).
-  fetch "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/$tag" "$tmp/release.json" || { say "Couldn't read the llama.cpp release details."; return 1; }
+  fetch "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/$tag" "$tmp/release.json" || continue
+  ok=1
+  for f in $asset $extra; do grep -q "\"name\": *\"$f\"" "$tmp/release.json" || ok=""; done
+  [ -n "$ok" ] && { found=1; break; }
+  done
+  [ -n "$found" ] || { say "No recent llama.cpp build has the $variant files for $os/$la."; return 1; }
   digest() { tr ',' '\n' <"$tmp/release.json" | awk -v n="\"$1\"" '$0 ~ "\"name\": *" n {f=1} f && /"digest"/ {gsub(/.*sha256:|".*/, ""); print; exit}'; }
 
   rm -rf "$tmp/l"; mkdir -p "$tmp/l"
@@ -135,18 +145,24 @@ install_llama() {
 
 if [ "${NODOVI_SKIP_LLAMA:-}" = 1 ]; then
   :
-elif command -v llama-server >/dev/null 2>&1; then
-  say ""
-  say "Found llama-server on your PATH; the agent will use it."
-  llama_ok=1
 else
   say ""
   install_llama || say "Skipped llama.cpp. Install it yourself (https://github.com/ggml-org/llama.cpp) or run this installer again."
+  if existing="$(command -v llama-server 2>/dev/null)" && [ -n "$existing" ]; then
+    if [ -n "$llama_ok" ]; then
+      say "You also have llama-server at $existing. The agent uses the one it installed;"
+      say "to use yours instead: nodovi llama use \"$existing\""
+    else
+      say "Found llama-server at $existing; the agent will use it."
+      llama_ok=1
+    fi
+  fi
 fi
 mkdir -p "$data/models" 2>/dev/null || true
 
 say ""
 say "Next:"
 say "  nodovi models add <your-model.gguf>   serve a model (or put .gguf files in $data/models)"
+say "  nodovi llama                          see which llama-server the agent uses (or: nodovi llama use <path>)"
 say "  nodovi up                             connect this machine (shows a code to approve)"
 say "  nodovi service install                keep it running in the background"

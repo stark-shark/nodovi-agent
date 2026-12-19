@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -50,6 +51,11 @@ type Veto struct {
 	// models and change llama.cpp's settings; "off" allows none of that.
 	// Nothing from the dashboard can add commands, bots or harnesses.
 	RemoteManagement string `json:"remote_management,omitempty"`
+	// LlamaServer is the llama-server the agent runs (a file or the folder
+	// that holds it). Empty: the copy the installer put in the agent's data
+	// folder, else the one on PATH. Set it with `nodovi llama use`; it can
+	// only be set here on the machine, never from the dashboard.
+	LlamaServer string `json:"llama_server,omitempty"`
 }
 
 // RemoteModels reports whether the dashboard may manage models here.
@@ -120,6 +126,9 @@ func (v *Veto) Validate() error {
 	}
 	if v.MaxTokensCap < 0 {
 		return errors.New("max_tokens_cap must be >= 0")
+	}
+	if v.LlamaServer != "" && !filepath.IsAbs(v.LlamaServer) {
+		return errors.New("llama_server must be an absolute path")
 	}
 	for name, h := range v.Harnesses {
 		if err := h.Validate(name); err != nil {

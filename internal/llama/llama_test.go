@@ -73,19 +73,19 @@ func TestFindServer(t *testing.T) {
 	data := t.TempDir()
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("NODOVI_LLAMA_SERVER", "")
-	if _, err := FindServer(data); err != ErrNotFound {
+	if _, err := FindServer(data, ""); err != ErrNotFound {
 		t.Fatalf("want ErrNotFound, got %v", err)
 	}
 	bin := filepath.Join(data, "llama", "build", "bin", exeName())
 	touch(t, bin, 0o755)
-	got, err := FindServer(data)
+	got, err := FindServer(data, "")
 	if err != nil || got != bin {
 		t.Fatalf("got %q %v", got, err)
 	}
 	other := filepath.Join(t.TempDir(), exeName())
 	touch(t, other, 0o755)
 	t.Setenv("NODOVI_LLAMA_SERVER", other)
-	if got, _ := FindServer(data); got != other {
+	if got, _ := FindServer(data, ""); got != other {
 		t.Fatalf("env override ignored: %q", got)
 	}
 }
@@ -183,5 +183,37 @@ func TestSupervisorApplyRestartsWithNewFlags(t *testing.T) {
 	case <-done:
 	case <-time.After(15 * time.Second):
 		t.Fatal("Run did not return after cancel")
+	}
+}
+
+func TestFindServerPreferred(t *testing.T) {
+	t.Setenv("NODOVI_LLAMA_SERVER", "")
+	data := t.TempDir()
+	bundled := filepath.Join(data, "llama", exeName())
+	mustExec(t, bundled)
+	own := t.TempDir()
+	ownBin := filepath.Join(own, exeName())
+	mustExec(t, ownBin)
+	if got, _ := FindServer(data, ""); got != bundled {
+		t.Fatalf("default = %q, want bundled %q", got, bundled)
+	}
+	if got, _ := FindServer(data, own); got != ownBin {
+		t.Fatalf("folder choice = %q, want %q", got, ownBin)
+	}
+	if got, _ := FindServer(data, ownBin); got != ownBin {
+		t.Fatalf("file choice = %q, want %q", got, ownBin)
+	}
+	if _, err := FindServer(data, filepath.Join(own, "missing")); err == nil {
+		t.Fatal("missing choice accepted")
+	}
+}
+
+func mustExec(t *testing.T, p string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
 	}
 }

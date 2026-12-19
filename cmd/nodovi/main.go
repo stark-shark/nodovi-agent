@@ -66,6 +66,8 @@ func main() {
 		os.Exit(openCmd(args))
 	case "machine-key":
 		os.Exit(machineKey())
+	case "llama":
+		os.Exit(llamaCmd(args))
 	case "version", "--version", "-v":
 		fmt.Println(version)
 	case "help", "--help", "-h":
@@ -98,6 +100,9 @@ Usage:
   nodovi settings [set key=value ... | reset]
                      Show or change llama.cpp's settings (context size,
                      GPU layers, parallel requests, ...).
+  nodovi llama [use <path> | use bundled]
+                     Show which llama-server the agent runs, or switch
+                     between the installer's copy and your own.
   nodovi service install [--system]
                      Run in the background and start automatically
                      (also: uninstall, start, stop, restart, status).
@@ -322,7 +327,7 @@ func serve(ctx context.Context, log *slog.Logger, c *common, relayURL, nodeID, t
 	defer close(stopWatch)
 	go pol.Watch(stopWatch, 2*time.Second)
 
-	sup, code := startLlama(ctx, log, c, bu.Hostname(), bu.Port())
+	sup, code := startLlama(ctx, log, c, bu.Hostname(), bu.Port(), pol.Get().LlamaServer)
 	if code != 0 {
 		return code
 	}
@@ -419,7 +424,7 @@ func envOr(k, d string) string {
 // startLlama runs llama-server in the background when the owner hasn't
 // started one: "auto" does so only if nothing listens on the loopback backend
 // address, "on" requires it, "off" never does.
-func startLlama(ctx context.Context, log *slog.Logger, c *common, host, port string) (*llama.Supervisor, int) {
+func startLlama(ctx context.Context, log *slog.Logger, c *common, host, port, preferred string) (*llama.Supervisor, int) {
 	mode := *c.llamaMode
 	switch mode {
 	case "off":
@@ -445,7 +450,14 @@ func startLlama(ctx context.Context, log *slog.Logger, c *common, host, port str
 		log.Info("using the llama-server already running", "addr", addr)
 		return nil, 0
 	}
-	bin, err := llama.FindServer(llama.DataDir())
+	bin, err := llama.FindServer(llama.DataDir(), preferred)
+	if err != nil && preferred != "" {
+		log.Error("the llama-server chosen with `nodovi llama use` can't be run; pick another (`nodovi llama`)", "err", err)
+		if mode == "on" {
+			return nil, 1
+		}
+		return nil, 0
+	}
 	if err != nil {
 		if mode == "on" {
 			log.Error("llama-server not found; run the installer again or set NODOVI_LLAMA_SERVER", "err", err)
@@ -454,6 +466,7 @@ func startLlama(ctx context.Context, log *slog.Logger, c *common, host, port str
 		log.Warn("nothing is listening on the backend and llama-server isn't installed; start your model server, or run the installer again to get llama.cpp", "addr", addr)
 		return nil, 0
 	}
+	log.Info("using llama-server", "path", bin)
 	if models, _ := llama.Models(*c.modelsDir); len(models) == 0 {
 		log.Warn("no models yet; add one with `nodovi models add <file.gguf>`", "dir", *c.modelsDir)
 	}
