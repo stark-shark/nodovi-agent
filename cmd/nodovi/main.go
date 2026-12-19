@@ -68,6 +68,8 @@ func main() {
 		os.Exit(machineKey())
 	case "llama":
 		os.Exit(llamaCmd(args))
+	case "uninstall":
+		os.Exit(uninstallCmd(args))
 	case "version", "--version", "-v":
 		fmt.Println(version)
 	case "help", "--help", "-h":
@@ -106,6 +108,9 @@ Usage:
   nodovi service install [--system]
                      Run in the background and start automatically
                      (also: uninstall, start, stop, restart, status).
+  nodovi uninstall [--keep-models]
+                     Remove Nodovi from this computer: service, credentials,
+                     llama.cpp, models, settings and the program itself.
 
 Run "nodovi <command> -h" for flags.`)
 }
