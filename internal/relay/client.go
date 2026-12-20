@@ -84,6 +84,14 @@ type Config struct {
 	// organization was suspended or scheduled for deletion (default 15m).
 	// A removed machine never reconnects until restarted.
 	DeprovisionRetry time.Duration
+	// OnDeleted runs once when the relay says this machine was deleted in
+	// the dashboard (after the notice is saved). The agent's main uses it to
+	// hand off to `nodovi uninstall` and exit. Nil: just stop.
+	OnDeleted func()
+	// OnUpdate runs when the relay asks for a released agent version.
+	OnUpdate func(version string)
+	// OnConnected runs after each successful handshake with the relay.
+	OnConnected func()
 }
 
 func (c *Config) defaults() {
@@ -195,7 +203,10 @@ func (c *Client) Run(ctx context.Context) error {
 		if errors.As(err, &dep) {
 			// Not a network problem: don't hammer the relay.
 			c.deprovisioned(dep)
-			if dep.Reason == notice.Removed {
+			if dep.Reason == notice.Deleted && c.cfg.OnDeleted != nil {
+				c.cfg.OnDeleted()
+			}
+			if dep.Reason == notice.Removed || dep.Reason == notice.Deleted {
 				<-ctx.Done()
 				return nil
 			}
@@ -274,6 +285,9 @@ func (c *Client) session(ctx context.Context) error {
 	}
 	c.log.Info("relay connected", "session", w.SessionID, "max_concurrency", s.maxConc)
 	notice.Clear(c.cfg.NoticePath) // connected again: any earlier notice is over
+	if c.cfg.OnConnected != nil {
+		c.cfg.OnConnected()
+	}
 
 	errc := make(chan error, 6)
 	if c.cfg.EncKey != nil {
@@ -474,6 +488,11 @@ func (s *session) readLoop(ctx context.Context) error {
 			var cf proto.Cancel
 			if json.Unmarshal(b, &cf) == nil {
 				s.cancel(cf.RID)
+			}
+		case proto.TUpdate:
+			var u proto.Update
+			if json.Unmarshal(b, &u) == nil && u.Version != "" && s.c.cfg.OnUpdate != nil {
+				go s.c.cfg.OnUpdate(u.Version)
 			}
 		case proto.TDeprovisioned:
 			var d proto.Deprovisioned

@@ -84,3 +84,13 @@ func removeSelf(exe string) error {
 	}
 	return cmd.Start()
 }
+
+// spawnDetached starts the program in its own process that outlives this one.
+func spawnDetached(exe string, args ...string) error {
+	cmd := exec.Command(exe, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windows.CREATE_NO_WINDOW | windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP,
+	}
+	return cmd.Start()
+}

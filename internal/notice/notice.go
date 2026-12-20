@@ -20,6 +20,7 @@ const (
 	Removed      = "removed"
 	OrgSuspended = "org_suspended"
 	OrgDeleted   = "org_deleted"
+	Deleted      = "deleted" // deleted in the dashboard: the agent uninstalls itself (policy may veto)
 )
 
 // Notice is what the relay said, and when.
@@ -30,7 +31,9 @@ type Notice struct {
 }
 
 // Valid reports whether r is a reason the relay sends.
-func Valid(r string) bool { return r == Removed || r == OrgSuspended || r == OrgDeleted }
+func Valid(r string) bool {
+	return r == Removed || r == OrgSuspended || r == OrgDeleted || r == Deleted
+}
 
 // Human is a plain explanation and what to do next. It never uses the
 // relay's free text, so a notice can't put arbitrary words in the terminal.
@@ -40,6 +43,8 @@ func Human(reason string) string {
 		return "This machine's organization was suspended, so Nodovi disconnected it. Contact the organization's owner or Nodovi support. The agent checks again every 15 minutes."
 	case OrgDeleted:
 		return "This machine's organization is scheduled for deletion, so Nodovi disconnected it. An owner can restore the organization in the dashboard (Settings, Danger zone). The agent checks again every 15 minutes."
+	case Deleted:
+		return "This machine was deleted from its Nodovi organization. Unless this machine's policy file turns off remote_uninstall, the agent uninstalled itself (models were kept). Run the installer again to add it back."
 	default:
 		return "This machine was removed from its Nodovi organization, so it was disconnected and won't reconnect. To use it again, run `nodovi logout` and then `nodovi up`."
 	}

@@ -217,3 +217,47 @@ func mustExec(t *testing.T, p string) {
 		t.Fatal(err)
 	}
 }
+
+func TestSupervisorOffStopsAndOnStarts(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake")
+	}
+	dir := t.TempDir()
+	argsLog := filepath.Join(dir, "args")
+	bin := filepath.Join(dir, "llama-server")
+	script := "#!/bin/sh\necho start >> " + argsLog + "\nexec sleep 30\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s := &Supervisor{Bin: bin, ModelsDir: filepath.Join(dir, "models"), Port: "1", Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	_ = s.Apply(Settings{Off: true})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { s.Run(ctx); close(done) }()
+	starts := func() int {
+		b, _ := os.ReadFile(argsLog)
+		return strings.Count(string(b), "start")
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := starts(); n != 0 {
+		t.Fatalf("started %d times while off", n)
+	}
+	_ = s.Apply(Settings{})
+	for i := 0; i < 300 && starts() < 1; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if starts() != 1 {
+		t.Fatal("not started after turning on")
+	}
+	_ = s.Apply(Settings{Off: true})
+	time.Sleep(300 * time.Millisecond)
+	if n := starts(); n != 1 {
+		t.Fatalf("restarted while turned off: %d", n)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+}

@@ -42,6 +42,10 @@ func serviceConfig(system bool, args []string) *service.Config {
 			"Restart":   "always", // systemd
 			"KeepAlive": true,     // launchd
 			"RunAtLoad": true,     // launchd
+			// Windows: restart after a crash, and after an agent update
+			// (the agent exits so the new program starts).
+			"OnFailure":              "restart",
+			"OnFailureDelayDuration": "5s",
 		},
 	}
 	if runtime.GOOS == "windows" {

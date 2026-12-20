@@ -164,3 +164,49 @@ func httptestBody(s string) *readCloser { return &readCloser{strings.NewReader(s
 type readCloser struct{ *strings.Reader }
 
 func (readCloser) Close() error { return nil }
+
+// "deleted": the notice is saved, OnDeleted runs once and the agent stops dialing.
+func TestDeletedRunsOnDeletedOnce(t *testing.T) {
+	var dials atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dials.Add(1)
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		ctx := r.Context()
+		if _, _, err := c.Read(ctx); err != nil {
+			return
+		}
+		wb, _ := json.Marshal(proto.Welcome{Type: proto.TWelcome, V: proto.Version, SessionID: "s", MaxConcurrency: 1})
+		c.Write(ctx, websocket.MessageText, wb)
+		db, _ := json.Marshal(proto.Deprovisioned{Type: proto.TDeprovisioned, Reason: "deleted"})
+		c.Write(ctx, websocket.MessageText, db)
+		c.Close(4003, "deprovisioned: deleted")
+	}))
+	defer srv.Close()
+
+	np := filepath.Join(t.TempDir(), "deprovisioned.json")
+	var calls atomic.Int32
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cl := New(Config{
+		RelayURL: "ws" + strings.TrimPrefix(srv.URL, "http"), NodeID: "node-1", Token: "ndvn_x",
+		AgentVersion: "test", BackoffMin: time.Millisecond, BackoffMax: 2 * time.Millisecond, NoticePath: np,
+		OnDeleted: func() { calls.Add(1); cancel() },
+	}, nopBackend{}, slog.New(slog.NewTextHandler(&lockedBuf{}, nil)))
+	done := make(chan struct{})
+	go func() { cl.Run(ctx); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run didn't return after OnDeleted cancelled")
+	}
+	if calls.Load() != 1 || dials.Load() != 1 {
+		t.Fatalf("OnDeleted %d times, %d dials", calls.Load(), dials.Load())
+	}
+	if n := notice.Load(np); n == nil || n.Reason != notice.Deleted {
+		t.Fatalf("notice %+v", n)
+	}
+}

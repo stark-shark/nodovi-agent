@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/kardianos/service"
 
@@ -31,6 +32,11 @@ func uninstallCmd(args []string) int {
 	keepBinary := fs.Bool("keep-binary", false, "keep the nodovi program itself")
 	system := fs.Bool("system", false, "the background service was installed with --system (macOS/Linux)")
 	yes := fs.Bool("yes", false, "don't ask for confirmation")
+	// --remote: started by the agent itself after the machine was deleted in
+	// the dashboard. Waits for the agent to exit, finds the service whether
+	// it was installed per user or with --system, and doesn't stop it (the
+	// agent already exited; under systemd stopping it would end this process).
+	remote := fs.Bool("remote", false, "")
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, `Usage: nodovi uninstall [--keep-models] [--keep-binary] [--system] [--yes]
 
@@ -41,6 +47,22 @@ On Windows, run it from an Administrator terminal if the service is installed.`)
 	}
 	_ = fs.Parse(args)
 
+	if *remote {
+		*yes = true
+		for i := 0; i < 60; i++ {
+			if _, err := local.Dial(local.DefaultStatePath()); err != nil {
+				break
+			}
+			time.Sleep(time.Second)
+		}
+		if !*system {
+			if s, err := service.New(noopProgram{}, serviceConfig(false, nil)); err == nil {
+				if _, err := s.Status(); errors.Is(err, service.ErrNotInstalled) {
+					*system = runtime.GOOS != "windows"
+				}
+			}
+		}
+	}
 	dir := home.Dir()
 	exe := exePath()
 	creds, _ := enroll.Load(enroll.DefaultPath())
@@ -97,7 +119,9 @@ On Windows, run it from an Administrator terminal if the service is installed.`)
 	// The service first: if it can't be removed, stop before deleting the
 	// files it runs from.
 	if svcInstalled {
-		_ = svc.Stop()
+		if !*remote {
+			_ = svc.Stop()
+		}
 		if err := svc.Uninstall(); err != nil {
 			fmt.Fprintln(os.Stderr, "Couldn't remove the background service:", err)
 			if runtime.GOOS == "windows" {

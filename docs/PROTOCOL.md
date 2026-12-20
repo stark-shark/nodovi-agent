@@ -103,13 +103,19 @@ closes the connection with code 4003:
 {"type": "deprovisioned", "reason": "removed", "message": "This machine was removed from its Nodovi organization, so it was disconnected."}
 ```
 
-`reason` is `removed`, `org_suspended` or `org_deleted`. Reconnects are then
+`reason` is `removed`, `org_suspended`, `org_deleted` or `deleted`. Reconnects are then
 refused with `{"error": {"code": "machine_deprovisioned", "reason": "…"}}`
 (HTTP 401 for `removed`, 403 otherwise). The agent logs the message, stops its
 reconnect loop (`removed`: until restarted; the organization reasons: one try
 every 15 minutes, in case it's restored) and shows the notice in
-`nodovi status` and the local panel. It is a notice only: nothing runs on the
-machine because of it.
+`nodovi status` and the local panel. For those reasons it is a notice only:
+nothing runs on the machine because of it.
+
+`deleted` (an owner deleted a disabled machine in the dashboard) is the one
+exception: the agent runs its own built-in uninstall (`nodovi uninstall
+--keep-models`) and exits. It's a fixed action, never a command from the
+cloud, and the machine's owner can turn it off in the local policy file with
+`"remote_uninstall": false` (the agent then just stops, like `removed`).
 
 ## Enrollment (HTTP, before the WebSocket exists)
 

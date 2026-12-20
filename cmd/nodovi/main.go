@@ -49,9 +49,11 @@ func main() {
 	args := os.Args[2:]
 	switch os.Args[1] {
 	case "up":
-		os.Exit(up(args))
+		os.Exit(afterCommand(up(args)))
 	case "run":
-		os.Exit(run(args))
+		os.Exit(afterCommand(run(args)))
+	case "update":
+		os.Exit(updateCmd(args))
 	case "status":
 		os.Exit(status(args))
 	case "logout":
@@ -108,6 +110,9 @@ Usage:
   nodovi service install [--system]
                      Run in the background and start automatically
                      (also: uninstall, start, stop, restart, status).
+  nodovi update [version | --rollback]
+                     Update this agent (latest version by default), or go
+                     back to the version before the last update.
   nodovi uninstall [--keep-models]
                      Remove Nodovi from this computer: service, credentials,
                      llama.cpp, models, settings and the program itself.
@@ -158,6 +163,20 @@ func hw(noHostname bool) *proto.HW {
 			h.Hostname = name
 		}
 	}
+	return h
+}
+
+// withGPU adds the GPU name and memory llama.cpp reports. It asks the
+// llama-server the agent runs, or the one it would run, so it also works
+// with an external backend as long as llama.cpp is installed.
+func withGPU(ctx context.Context, h *proto.HW, sup *llama.Supervisor, preferred string) *proto.HW {
+	bin := ""
+	if sup != nil {
+		bin = sup.Bin
+	} else if b, err := llama.FindServer(llama.DataDir(), preferred); err == nil {
+		bin = b
+	}
+	h.GPU, h.VRAMMB = llama.Summary(llama.ListDevices(ctx, bin))
 	return h
 }
 
@@ -314,6 +333,9 @@ func run(args []string) int {
 }
 
 func serve(ctx context.Context, log *slog.Logger, c *common, relayURL, nodeID, token string, enc *ecdh.PrivateKey) int {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	uninstallAfter := false
 	if err := relay.ValidateRelayURL(relayURL); err != nil {
 		log.Error("invalid relay url", "err", err)
 		return 2
@@ -331,6 +353,11 @@ func serve(ctx context.Context, log *slog.Logger, c *common, relayURL, nodeID, t
 	stopWatch := make(chan struct{})
 	defer close(stopWatch)
 	go pol.Watch(stopWatch, 2*time.Second)
+
+	upd := &updater{log: log, pol: pol, cancel: cancel}
+	if upd.boot() {
+		return restartSelf() // rolled back to the previous version
+	}
 
 	sup, code := startLlama(ctx, log, c, bu.Hostname(), bu.Port(), pol.Get().LlamaServer)
 	if code != 0 {
@@ -357,10 +384,23 @@ func serve(ctx context.Context, log *slog.Logger, c *common, relayURL, nodeID, t
 		AgentVersion:   version,
 		MaxConcurrency: *c.maxConc,
 		Policy:         pol,
-		HW:             hw(*c.noHostname),
+		HW:             withGPU(ctx, hw(*c.noHostname), sup, pol.Get().LlamaServer),
 		EncKey:         enc,
 		Manager:        mgr,
 		NoticePath:     notice.DefaultPath(),
+		// Deleted in the dashboard: stop, then hand off to the built-in
+		// uninstall (models kept) unless the local policy says no.
+		OnDeleted: func() {
+			if !pol.Get().AllowsRemoteUninstall() {
+				log.Warn("this machine was deleted in the dashboard; remote_uninstall is off in the policy file, so the agent only stops")
+				return
+			}
+			log.Warn("this machine was deleted in the dashboard; uninstalling the agent (models are kept)")
+			uninstallAfter = true
+			cancel()
+		},
+		OnUpdate:    upd.request,
+		OnConnected: upd.connected,
 	}, b, log)
 	mgr.OnChange = cl.StatusChanged
 	puller.OnChange = cl.StatusChanged
@@ -373,9 +413,24 @@ func serve(ctx context.Context, log *slog.Logger, c *common, relayURL, nodeID, t
 	}
 
 	log.Info("nodovi agent starting", "version", version, "node", nodeID, "backend", bu.String(), "policy", *c.policy)
-	if err := cl.Run(ctx); err != nil {
+	err = cl.Run(ctx)
+	if upd.restart.Load() {
+		return restartSelf()
+	}
+	if err != nil {
 		log.Error("agent stopped", "err", err)
 		return 1
+	}
+	if uninstallAfter {
+		// A separate process: it waits for this one to exit, then removes
+		// the service, the agent's data (not models), its PATH entry and
+		// the program.
+		if err := spawnDetached(exePath(), "uninstall", "--remote", "--keep-models", "--yes"); err != nil {
+			log.Error("couldn't start the uninstall; run `nodovi uninstall --keep-models`", "err", err)
+			return 1
+		}
+		log.Info("agent stopped; uninstalling")
+		return 0
 	}
 	log.Info("agent stopped")
 	return 0

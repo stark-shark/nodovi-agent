@@ -48,17 +48,18 @@ func (c Config) Validate() error {
 
 // Status is what the machine reports back.
 type Status struct {
-	Version   int64           `json:"version"`
-	State     string          `json:"state"` // applied | error | off
-	Error     string          `json:"error,omitempty"`
-	Source    string          `json:"source,omitempty"` // dashboard | local
-	Managed   bool            `json:"managed"`          // the agent runs llama.cpp itself
-	Llama     llama.Settings  `json:"llama"`
-	Pull      []pull.Source   `json:"pull,omitempty"`
-	Downloads []pull.Progress `json:"downloads,omitempty"`
-	Files     []string        `json:"files"`
-	FreeBytes uint64          `json:"free_bytes,omitempty"`
-	At        time.Time       `json:"at"`
+	Version   int64            `json:"version"`
+	State     string           `json:"state"` // applied | error | off
+	Error     string           `json:"error,omitempty"`
+	Source    string           `json:"source,omitempty"` // dashboard | local
+	Managed   bool             `json:"managed"`          // the agent runs llama.cpp itself
+	Llama     llama.Settings   `json:"llama"`
+	Pull      []pull.Source    `json:"pull,omitempty"`
+	Downloads []pull.Progress  `json:"downloads,omitempty"`
+	Files     []string         `json:"files"`
+	Sizes     map[string]int64 `json:"sizes,omitempty"` // bytes per file in Files (all parts of a split model)
+	FreeBytes uint64           `json:"free_bytes,omitempty"`
+	At        time.Time        `json:"at"`
 }
 
 // Sources of a change.
@@ -237,6 +238,7 @@ func (m *Manager) Status() Status {
 	if st.Files == nil {
 		st.Files = []string{}
 	}
+	st.Sizes = llama.ModelSizes(m.ModelsDir, st.Files)
 	if free, err := pull.Free(m.ModelsDir); err == nil {
 		st.FreeBytes = free
 	}

@@ -125,6 +125,33 @@ func isExec(p string) bool {
 
 // Models lists the .gguf files in dir (names without the extension are the
 // model ids llama-server's router mode reports). Multi-part files list once.
+// ModelSizes gives each model's size on disk, adding up every part of a
+// split model ("x-00001-of-00003.gguf" and its siblings). Unreadable files
+// are left out.
+func ModelSizes(dir string, files []string) map[string]int64 {
+	ents, err := os.ReadDir(dir)
+	if err != nil || len(files) == 0 {
+		return nil
+	}
+	out := make(map[string]int64, len(files))
+	for _, f := range files {
+		prefix := ""
+		if i := strings.Index(f, "-00001-of-"); i >= 0 {
+			prefix = f[:i+1]
+		}
+		for _, e := range ents {
+			n := e.Name()
+			if n != f && (prefix == "" || !strings.HasPrefix(n, prefix) || !strings.Contains(n, "-of-")) {
+				continue
+			}
+			if info, err := e.Info(); err == nil {
+				out[f] += info.Size()
+			}
+		}
+	}
+	return out
+}
+
 func Models(dir string) ([]string, error) {
 	ents, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -240,6 +267,23 @@ type Supervisor struct {
 	settings Settings
 	stopCur  context.CancelFunc // stops the running server for a restart
 	restart  bool
+	wake     chan struct{} // nudges Run while the server is turned off
+}
+
+func (s *Supervisor) wakeCh() chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.wake == nil {
+		s.wake = make(chan struct{}, 1)
+	}
+	return s.wake
+}
+
+// Off reports whether the server is turned off (settings.Off).
+func (s *Supervisor) Off() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.settings.Off
 }
 
 // Settings returns the settings the server runs (or will next run) with.
@@ -255,8 +299,9 @@ func (s *Supervisor) Apply(st Settings) error {
 	if err := st.Validate(); err != nil {
 		return err
 	}
+	wake := s.wakeCh()
 	s.mu.Lock()
-	same := slices.Equal(s.settings.Args(), st.Args())
+	same := slices.Equal(s.settings.Args(), st.Args()) && s.settings.Off == st.Off
 	s.settings = st
 	stop := s.stopCur
 	if !same && stop != nil {
@@ -264,8 +309,18 @@ func (s *Supervisor) Apply(st Settings) error {
 	}
 	s.mu.Unlock()
 	if !same && stop != nil {
-		s.Log.Info("restarting llama-server with new settings", "args", strings.Join(st.Args(), " "))
+		if st.Off {
+			s.Log.Info("turning llama-server off")
+		} else {
+			s.Log.Info("restarting llama-server with new settings", "args", strings.Join(st.Args(), " "))
+		}
 		stop()
+	}
+	if !same {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
 	}
 	return nil
 }
@@ -275,6 +330,20 @@ func (s *Supervisor) Apply(st Settings) error {
 func (s *Supervisor) Run(ctx context.Context) {
 	backoff := time.Second
 	for {
+		if s.Off() {
+			s.Log.Info("llama-server is turned off; turn it on from the dashboard or `nodovi settings`")
+			for s.Off() {
+				select {
+				case <-ctx.Done():
+					return
+				case <-s.wakeCh():
+				}
+			}
+			s.Log.Info("llama-server turned on")
+			s.mu.Lock()
+			s.restart = false
+			s.mu.Unlock()
+		}
 		start := time.Now()
 		err := s.once(ctx)
 		if ctx.Err() != nil {

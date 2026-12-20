@@ -21,6 +21,9 @@ type Settings struct {
 	BatchSize  int    `json:"batch_size,omitempty"`   // --batch-size
 	UBatchSize int    `json:"ubatch_size,omitempty"`  // --ubatch-size
 	ModelsMax  int    `json:"models_max,omitempty"`   // --models-max, models loaded at once (router mode)
+	// Off stops llama-server and keeps it stopped (dashboard "Turn off");
+	// the agent stays connected. Not a flag.
+	Off bool `json:"off,omitempty"`
 }
 
 // CacheTypes are the KV-cache types llama-server accepts.

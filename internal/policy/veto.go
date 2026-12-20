@@ -56,6 +56,25 @@ type Veto struct {
 	// folder, else the one on PATH. Set it with `nodovi llama use`; it can
 	// only be set here on the machine, never from the dashboard.
 	LlamaServer string `json:"llama_server,omitempty"`
+	// RemoteUninstall says whether deleting this machine in the dashboard
+	// makes the agent uninstall itself (its built-in `nodovi uninstall
+	// --keep-models`; models are kept). Default true; false makes the agent
+	// just stop, as if it had been removed.
+	RemoteUninstall *bool `json:"remote_uninstall,omitempty"`
+	// RemoteUpdate says whether the dashboard may update this agent (fleet
+	// updates, automatic updates). Default true; false keeps it on whatever
+	// version is installed until someone runs `nodovi update` here.
+	RemoteUpdate *bool `json:"remote_update,omitempty"`
+}
+
+// AllowsRemoteUpdate reports whether an "update" frame may update the agent.
+func (v *Veto) AllowsRemoteUpdate() bool {
+	return v == nil || v.RemoteUpdate == nil || *v.RemoteUpdate
+}
+
+// AllowsRemoteUninstall reports whether a "deleted" notice may uninstall the agent.
+func (v *Veto) AllowsRemoteUninstall() bool {
+	return v == nil || v.RemoteUninstall == nil || *v.RemoteUninstall
 }
 
 // RemoteModels reports whether the dashboard may manage models here.

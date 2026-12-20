@@ -33,12 +33,21 @@ const (
 	// connection: the machine was removed or its organization suspended or
 	// deleted. A notice only.
 	TDeprovisioned = "deprovisioned"
+	// TUpdate asks the agent to update itself to a released version (fleet
+	// updates). Older agents ignore unknown frame types.
+	TUpdate = "update"
 )
+
+// Update asks the agent to install a released agent version and restart.
+type Update struct {
+	Type    string `json:"type"`
+	Version string `json:"version"` // "0.1.5", no "v"
+}
 
 // Deprovisioned says why the relay is disconnecting this machine for good.
 type Deprovisioned struct {
 	Type    string `json:"type"`
-	Reason  string `json:"reason"` // removed | org_suspended | org_deleted
+	Reason  string `json:"reason"` // removed | org_suspended | org_deleted | deleted
 	Message string `json:"message,omitempty"`
 }
 
@@ -91,6 +100,7 @@ type HW struct {
 	Arch     string `json:"arch,omitempty"`
 	Hostname string `json:"hostname,omitempty"`
 	GPU      string `json:"gpu,omitempty"`
+	VRAMMB   int    `json:"vram_total_mb,omitempty"` // total GPU memory across devices
 }
 
 type Welcome struct {
